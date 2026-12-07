@@ -134,6 +134,7 @@ check(not re.search(r"(storepass|keypass|ks-pass|key-pass)[: ]+(?!env)", s), "no
 check("trap 'rm -rf \"$tmp\"' EXIT" in s and "umask 077" in s, "keystore in a private temp dir, always deleted")
 check(not re.search(r"echo[^\n]*\$\{?KS_(PASS|B64|ALIAS)", s) and "set -x" not in s, "secrets never printed")
 check("--v1-signing-enabled false --v4-signing-enabled false" in s, "v2+v3 signature only")
+check("bom=$'\\xef\\xbb\\xbf'" in s and s.count('#"$bom"') == 3, "secrets stored from Windows (UTF-8 BOM, CRLF) are cleaned")
 check("exactly one signer" in s and "nothing signed" in s, "pinned certificate and single signer enforced")
 
 print()

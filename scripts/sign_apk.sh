@@ -51,8 +51,11 @@ if [[ "$pin" == "dry-run" ]]; then
 else
 	[[ "$pin" =~ ^[0-9a-f]{64}$ ]] || fail "bad pinned certificate"
 	[[ -n "${KS_B64:-}" && -n "${KS_PASS:-}" && -n "${KS_ALIAS:-}" ]] || fail "Android key secrets missing in environment 'release'"
-	KS_PASS="$(printf '%s' "$KS_PASS" | tr -d '\r\n')"; export KS_PASS
-	alias="$(printf '%s' "$KS_ALIAS" | tr -d '\r\n')"
+	# Secrets stored from Windows PowerShell 5.1 arrive with a UTF-8 BOM and CRLF: strip both.
+	bom=$'\xef\xbb\xbf'
+	KS_PASS="${KS_PASS#"$bom"}"; KS_PASS="$(printf '%s' "$KS_PASS" | tr -d '\r\n')"; export KS_PASS
+	alias="${KS_ALIAS#"$bom"}"; alias="$(printf '%s' "$alias" | tr -d '\r\n')"
+	KS_B64="${KS_B64#"$bom"}"
 	printf '%s' "$KS_B64" | tr -d '\r\n ' | base64 --decode > "$ks" 2>/dev/null || fail "keystore secret is not valid base64"
 	unset KS_B64
 	"$KEYTOOL" -exportcert -keystore "$ks" -storepass:env KS_PASS -alias "$alias" -file "$tmp/cert.der" > /dev/null 2>&1 \
