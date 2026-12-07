@@ -1,0 +1,343 @@
+# LOOT LAUNCH – build, test on real Windows, sign and publish a native beta.
+#
+# Runs ONLY when started by hand (Actions tab / GitHub app / API); never on push.
+# Public repository: GitHub-hosted runners are free here. The game source stays
+# in the PRIVATE repository and is read with a read-only deploy key.
+#
+#   build         (ubuntu)  regression tests, Windows EXE + installer + ZIP, APK signed
+#                           with a throw-away key, Windows-only manifest
+#   windows-test  (windows) silent install, files/registry/shortcuts, headless game
+#                           start, launcher update + checksum, uninstall keeps saves
+#   publish       (ubuntu, environment "release")  the ONLY job that sees the official
+#                           Android key: re-sign, verify pinned certificate, manifest,
+#                           draft release -> verify assets -> latest -> verify public files
+#
+# Secrets: LOOT_SOURCE_DEPLOY_KEY (repo), LOOT_ANDROID_KEYSTORE_BASE64,
+# LOOT_ANDROID_KEYSTORE_PASSWORD, LOOT_ANDROID_KEY_ALIAS (environment "release").
+# Logs are public: no step prints secrets, keys or source files.
+name: Release (manual)
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: 'Version code (e.g. 100030); must be higher than the latest release'
+        required: true
+        type: string
+      source_ref:
+        description: 'Branch, tag or commit of Broosskyy/LOOT-LAUNCH'
+        required: true
+        default: 'integration/loot-launch-beta-party-run-20261123'
+        type: string
+      android:
+        description: 'Include the Android APK (needs the official key in environment "release")'
+        required: true
+        default: true
+        type: boolean
+      notes:
+        description: 'Release notes (optional; "\n" for new lines)'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  GODOT_VERSION: '4.7.2'
+  SOURCE_REPO: 'Broosskyy/LOOT-LAUNCH'
+  PINNED_CERT: '91995448536f5266e1e0196b3360420826e607d195e1c624fa9c3662b969c7cb'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    outputs:
+      commit: ${{ steps.src.outputs.commit }}
+      code: ${{ steps.check.outputs.code }}
+    steps:
+      - name: Check version code
+        id: check
+        env:
+          CODE: ${{ inputs.version_code }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CODE" =~ ^[0-9]{6,10}$ ]] && (( CODE >= 100000 && CODE <= 2100000000 )) || { echo "::error::bad version code"; exit 1; }
+          if gh release view "beta-v$CODE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::beta-v$CODE already exists – published binaries are never replaced"; exit 1
+          fi
+          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[].tagName|select(startswith("beta-v"))|ltrimstr("beta-v")|tonumber]|max // 0')"
+          (( CODE > latest )) || { echo "::error::version $CODE is not above the latest release $latest"; exit 1; }
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+
+      - name: Check out private game source (read-only deploy key)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ inputs.source_ref }}
+          ssh-key: ${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+          fetch-depth: 1
+
+      - name: Record source commit
+        id: src
+        working-directory: src
+        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Install Godot, export templates, NSIS, Android SDK settings
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y -qq nsis > /dev/null
+          root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          yes | "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" --licenses > /dev/null || true
+          "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" "platform-tools" "build-tools;35.0.1" > /dev/null
+          base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION-stable"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$base/Godot_v$GODOT_VERSION-stable_linux.x86_64.zip"
+          unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
+          sudo install -m755 "$RUNNER_TEMP/Godot_v$GODOT_VERSION-stable_linux.x86_64" /usr/local/bin/godot
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/templates.tpz" "$base/Godot_v$GODOT_VERSION-stable_export_templates.tpz"
+          tpl="$HOME/.local/share/godot/export_templates/$GODOT_VERSION.stable"
+          mkdir -p "$tpl"
+          unzip -q -j "$RUNNER_TEMP/templates.tpz" 'templates/android_release.apk' 'templates/android_debug.apk' \
+            'templates/windows_release_x86_64.exe' 'templates/version.txt' -d "$tpl"
+          mkdir -p "$HOME/.config/godot"
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' \
+            "$root" "$JAVA_HOME" > "$HOME/.config/godot/editor_settings-4.tres"
+          echo "$root/build-tools/35.0.1" >> "$GITHUB_PATH"
+          godot --version
+
+      - name: Import project
+        working-directory: src
+        run: |
+          set -euo pipefail
+          timeout 900 godot --headless --path . --import > "$RUNNER_TEMP/import.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/import.log"; exit 1; }
+          git status --porcelain --untracked-files=no | head -20
+
+      - name: Build and test (tools/release/build_native_release.sh)
+        working-directory: src
+        env:
+          CODE: ${{ steps.check.outputs.code }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          set -euo pipefail
+          # Throw-away key only for the export; publish re-signs with the official key.
+          pw="$(openssl rand -hex 24)"; export ANDROID_PRESIGN_PASSWORD="$pw"; echo "::add-mask::$pw"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.p12" -storetype PKCS12 -alias throwaway -keyalg RSA \
+            -keysize 2048 -validity 2 -dname "CN=LOOT LAUNCH CI THROWAWAY" -storepass:env ANDROID_PRESIGN_PASSWORD > /dev/null 2>&1
+          export ANDROID_PRESIGN_KEYSTORE="$RUNNER_TEMP/throwaway.p12" ANDROID_PRESIGN_ALIAS=throwaway
+          if [[ -n "$NOTES" ]]; then printf '%b\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
+          else printf 'LOOT LAUNCH Beta %s\n' "$CODE" > "$RUNNER_TEMP/notes.md"; fi
+          out="$RUNNER_TEMP/out"
+          if ! tools/release/build_native_release.sh "$CODE" "$out" "$RUNNER_TEMP/notes.md"; then
+            for f in "$out"/*.log; do echo "== $(basename "$f")"; tail -n 40 "$f"; done
+            exit 1
+          fi
+          rm -f "$out"/*.idsig
+          aapt dump badging "$out/loot-launch-android-$CODE-unsigned.apk" | head -n 3
+          ( cd "$out" && sha256sum ./*.exe ./*.zip ./*.apk ./manifest.json )
+          mkdir -p "$RUNNER_TEMP/dist"
+          cp "$out"/LootLaunchGame-*.exe "$out"/LootLaunchSetup-*.exe "$out"/Loot-Launch-Windows-x64.zip \
+             "$out"/manifest.json "$out"/*-unsigned.apk "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-build
+          path: ${{ runner.temp }}/dist
+          retention-days: 2
+          compression-level: 0
+
+  windows-test:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CODE: ${{ needs.build.outputs.code }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: dist
+
+      - name: Silent install (per user, no admin)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $p = Start-Process "dist\LootLaunchSetup-$env:CODE.exe" -ArgumentList '/S' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit $($p.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LOOT LAUNCH'
+          foreach ($f in 'LootLaunch.exe', 'LootLaunchGame.exe', 'Uninstall.exe', 'installed.version', 'README.txt') {
+            if (-not (Test-Path (Join-Path $dir $f))) { throw "missing $f" }
+          }
+          if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne $env:CODE) { throw 'installed.version mismatch' }
+          $m = Get-Content dist\manifest.json -Raw | ConvertFrom-Json
+          if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash.ToLower() -ne $m.windows.sha256) { throw 'installed game differs from manifest' }
+          $reg = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LootLaunch'
+          "Registry: $($reg.DisplayName) $($reg.DisplayVersion)"
+          if (-not $reg.DisplayVersion) { throw 'no uninstall entry' }
+          $desktop = [Environment]::GetFolderPath('Desktop'); $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'LOOT LAUNCH'
+          if (-not (Test-Path (Join-Path $desktop 'LOOT LAUNCH.lnk'))) { throw 'no desktop shortcut' }
+          if (-not (Test-Path (Join-Path $menu 'LOOT LAUNCH.lnk'))) { throw 'no start menu shortcut' }
+          'PASS install'
+
+      - name: Game starts on real Windows (headless)
+        shell: pwsh
+        run: |
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LOOT LAUNCH'
+          $log = Join-Path $env:RUNNER_TEMP 'game.log'
+          $p = Start-Process (Join-Path $dir 'LootLaunchGame.exe') -ArgumentList '--headless', '--quit-after', '600', '--log-file', "`"$log`"" -PassThru
+          if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'game did not quit within 180 s' }
+          if (Test-Path $log) { Get-Content $log -Tail 25 }
+          "exit code $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw 'game exited with an error' }
+          if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'SCRIPT ERROR|Parse Error' -Quiet)) { throw 'script errors at start' }
+          'PASS headless start'
+
+      - name: Launcher update with checksum (loopback test server)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LOOT LAUNCH'
+          $srv = Join-Path $env:RUNNER_TEMP 'srv'; New-Item -ItemType Directory -Force "$srv\beta-v$env:CODE" | Out-Null
+          Copy-Item "dist\LootLaunchGame-$env:CODE.exe" "$srv\beta-v$env:CODE\"
+          $m = Get-Content dist\manifest.json -Raw | ConvertFrom-Json
+          $m.windows.url = "http://127.0.0.1:8799/beta-v$env:CODE/LootLaunchGame-$env:CODE.exe"
+          [IO.File]::WriteAllText("$srv\manifest.json", ($m | ConvertTo-Json -Depth 10 -Compress))
+          # Pretend an older build is installed: the launcher must fetch, verify and swap.
+          Set-Content (Join-Path $dir 'installed.version') '100000'
+          # Software renderer for the runner (no GPU), only for this test.
+          Set-Content (Join-Path $dir 'override.cfg') "[rendering]`nrenderer/rendering_method=`"gl_compatibility`"`ngl_compatibility/fallback_to_angle=true`n"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8799', '--bind', '127.0.0.1' -WorkingDirectory $srv -PassThru
+          Start-Sleep 2
+          $env:LOOT_LAUNCH_UPDATE_TEST_BASE = 'http://127.0.0.1:8799'
+          $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
+          $done = $l.WaitForExit(240000)
+          Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $done) { $l.Kill(); Get-ChildItem $dir | Format-Table Name, Length | Out-String | Write-Host; throw 'launcher did not finish (dialog shown?)' }
+          Stop-Process $server.Id -Force
+          Remove-Item (Join-Path $dir 'override.cfg')
+          Get-ChildItem $dir | Format-Table Name, Length | Out-String | Write-Host
+          if (Test-Path (Join-Path $dir 'rejected.version')) { throw 'launcher rolled the update back (game failed to start)' }
+          if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne $env:CODE) { throw 'update not applied' }
+          if ((Get-Content (Join-Path $dir 'installed.version.previous')).Trim() -ne '100000') { throw 'no rollback record' }
+          if (-not (Test-Path (Join-Path $dir 'LootLaunchGame.exe.backup'))) { throw 'no backup of the previous game' }
+          if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash.ToLower() -ne $m.windows.sha256) { throw 'checksum mismatch after update' }
+          'PASS update'
+
+      - name: Uninstall keeps save data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LOOT LAUNCH'
+          $save = Join-Path $env:APPDATA 'Godot\app_userdata\LOOT LAUNCH'
+          New-Item -ItemType Directory -Force $save | Out-Null; Set-Content (Join-Path $save 'ci-keep.txt') 'x'
+          $p = Start-Process (Join-Path $dir 'Uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
+          if (Test-Path (Join-Path $dir 'LootLaunchGame.exe')) { throw 'game not removed' }
+          if (Test-Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\LootLaunch') { throw 'uninstall entry left' }
+          if (-not (Test-Path (Join-Path $save 'ci-keep.txt'))) { throw 'save data removed' }
+          'PASS uninstall'
+
+  publish:
+    needs: [build, windows-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: write
+    env:
+      CODE: ${{ needs.build.outputs.code }}
+      COMMIT: ${{ needs.build.outputs.commit }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the tested source commit (release tooling only)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ needs.build.outputs.commit }}
+          ssh-key: ${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}
+          persist-credentials: false
+          path: src
+          fetch-depth: 1
+          sparse-checkout: updates
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-build
+          path: dist
+
+      - uses: actions/setup-java@v4
+        if: ${{ inputs.android }}
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Sign the APK with the official release key (pinned certificate)
+        if: ${{ inputs.android }}
+        env:
+          KS_B64: ${{ secrets.LOOT_ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS_RAW: ${{ secrets.LOOT_ANDROID_KEYSTORE_PASSWORD }}
+          KS_ALIAS_RAW: ${{ secrets.LOOT_ANDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          [[ -n "$KS_B64" && -n "$KS_PASS_RAW" && -n "$KS_ALIAS_RAW" ]] || { echo "::error::Android key secrets missing in environment 'release'"; exit 1; }
+          export KS_PASS="$(printf '%s' "$KS_PASS_RAW" | tr -d '\r\n')"; alias="$(printf '%s' "$KS_ALIAS_RAW" | tr -d '\r\n')"
+          ks="$RUNNER_TEMP/release.ks"; umask 077
+          printf '%s' "$KS_B64" | tr -d '\r\n ' | base64 --decode > "$ks"
+          keytool -exportcert -keystore "$ks" -storepass:env KS_PASS -alias "$alias" -file "$RUNNER_TEMP/cert.der" > /dev/null
+          [[ "$(sha256sum "$RUNNER_TEMP/cert.der" | cut -d' ' -f1)" == "$PINNED_CERT" ]] || { rm -f "$ks"; echo "::error::not the pinned release certificate"; exit 1; }
+          signer="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)apksigner"
+          "$signer" sign --ks "$ks" --ks-key-alias "$alias" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
+            --v1-signing-enabled false --v4-signing-enabled false \
+            --out "dist/loot-launch-android-$CODE.apk" "dist/loot-launch-android-$CODE-unsigned.apk"
+          rm -f "$ks"
+          certs="$("$signer" verify --print-certs "dist/loot-launch-android-$CODE.apk")"
+          [[ "$(grep -c 'certificate SHA-256 digest' <<<"$certs")" == 1 ]] && grep -q "certificate SHA-256 digest: $PINNED_CERT" <<<"$certs" \
+            || { echo "::error::APK signature check failed"; exit 1; }
+          echo "APK signed with the pinned release certificate"
+
+      - name: Final manifest and checksums
+        run: |
+          set -euo pipefail
+          args=(--version "$CODE" --windows "dist/LootLaunchGame-$CODE.exe" --installer "dist/LootLaunchSetup-$CODE.exe"
+                --commit "$COMMIT" --changelog dist/notes.md --out dist/manifest.json)
+          if [[ "${{ inputs.android }}" == "true" ]]; then args+=(--android "dist/loot-launch-android-$CODE.apk"); fi
+          python3 src/updates/build_manifest.py "${args[@]}"
+          rm -f dist/*-unsigned.apk
+          (cd dist && sha256sum ./*.exe ./*.zip ./manifest.json $(ls ./*.apk 2>/dev/null) > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Publish draft, verify, then make it the latest release
+        run: |
+          set -euo pipefail
+          tag="beta-v$CODE"
+          assets=(dist/LootLaunchGame-$CODE.exe dist/LootLaunchSetup-$CODE.exe dist/Loot-Launch-Windows-x64.zip dist/manifest.json dist/SHA256SUMS)
+          platforms="Windows x64"
+          if [[ "${{ inputs.android }}" == "true" ]]; then assets=(dist/loot-launch-android-$CODE.apk "${assets[@]}"); platforms="Android ARM64 und Windows x64"; fi
+          { echo "LOOT LAUNCH Beta $CODE – $platforms."; echo; cat dist/notes.md; echo
+            echo "Windows: LootLaunchSetup-$CODE.exe installieren (Startmenü, Desktop, Deinstallation); Updates kommen automatisch beim Start."
+            echo "Android: APK öffnen und Installation bestätigen; künftige Updates direkt im Spiel."; } > "$RUNNER_TEMP/body.md"
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --title "LOOT LAUNCH Beta $CODE" --notes-file "$RUNNER_TEMP/body.md"
+          remote="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[]|"\(.name) \(.size)"')"
+          for a in "${assets[@]}"; do
+            grep -qx "$(basename "$a") $(stat -c%s "$a")" <<<"$remote" || { echo "::error::asset $(basename "$a") incomplete – release stays a draft"; exit 1; }
+          done
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          sleep 10
+          curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o "$RUNNER_TEMP/public.json"
+          cmp "$RUNNER_TEMP/public.json" dist/manifest.json && echo "Public manifest matches"
+          if [[ "${{ inputs.android }}" == "true" ]]; then
+            curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/loot-launch-android-$CODE.apk" -o "$RUNNER_TEMP/public.apk"
+            python3 -c "import sys; sys.path.insert(0,'src/updates'); from apk_signer import signer_cert_sha256 as s; assert s(sys.argv[1])==sys.argv[2]; print('Public APK signer verified')" "$RUNNER_TEMP/public.apk" "$PINNED_CERT"
+          fi
+          echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"
