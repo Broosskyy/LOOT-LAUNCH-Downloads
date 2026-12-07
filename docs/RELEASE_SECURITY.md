@@ -22,7 +22,7 @@ Regeln (automatisch geprüft mit `python3 scripts/check_release_workflow.py`):
 - `dry_run=true` + `real_key=true`: wie oben, aber der Job `sign` nutzt das Environment `release` (Freigabe durch den Owner) und den echten Schlüssel. So wird der fixierte Zertifikat-Pin vollständig geprüft. Der Entwurf wird trotzdem gelöscht, es wird nichts veröffentlicht.
 - `version_code=auto` (Standard): nächste freie Nummer = höchstes `beta-v*`-Release (auch Entwürfe) + 10, beim ersten Release `FIRST_VERSION_CODE` (100030). Eine vorhandene Nummer wird nie wiederverwendet, kleinere Nummern werden abgelehnt; `concurrency: release` verhindert parallele Läufe.
 - Echte Läufe und `real_key`-Testläufe brechen ab, wenn das APK nicht mit `PINNED_CERT` signiert ist oder der getestete Quellcode (`updates/release_channel.json`) einen anderen Schlüssel fixiert.
-- `windows-test` prüft zusätzlich, dass der Launcher ein Update mit falscher Prüfsumme ablehnt und das installierte Spiel unverändert lässt.
+- `windows-test` prüft zusätzlich, dass der Launcher ein Update mit falscher Prüfsumme ablehnt und das installierte Spiel unverändert lässt, und dass er eine Version, die beim Start sofort abstürzt, zurückrollt und danach nicht erneut lädt.
 
 ## Aktueller Release-Schlüssel
 

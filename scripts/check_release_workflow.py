@@ -122,6 +122,7 @@ check('[[ "$SIGNER" == "$PINNED_CERT" ]]' in text and "source pins another certi
       "real-key APK must carry the pinned certificate, and the source must pin the same one")
 check("(( CODE > latest ))" in text and "already exists" in text, "version code is unique and increasing")
 check("PASS manipulated release rejected" in text, "launcher test rejects a manipulated release")
+check("PASS rollback" in text and "rejected.version" in text, "launcher test rolls back a build that crashes at start and never re-offers it")
 
 # --- sign_apk.sh ------------------------------------------------------------------------
 s = SIGN.read_text(encoding="utf-8")

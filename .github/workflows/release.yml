@@ -308,6 +308,42 @@ jobs:
           if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash.ToLower() -ne $m.windows.sha256) { throw 'checksum mismatch after update' }
           'PASS update'
 
+      - name: Launcher rolls back a build that crashes at start
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = Join-Path $env:LOCALAPPDATA 'Programs\LOOT LAUNCH'
+          $next = [int]$env:CODE + 1
+          $srv = Join-Path $env:RUNNER_TEMP 'srv-crash'; New-Item -ItemType Directory -Force "$srv\beta-v$next" | Out-Null
+          # A "new build" that exits with an error right away (padded to a realistic size).
+          $exe = "$srv\beta-v$next\LootLaunchGame-$next.exe"
+          Add-Type -TypeDefinition 'public static class Crash { public static int Main() { return 3; } }' -OutputAssembly $exe -OutputType ConsoleApplication
+          $f = [IO.File]::Open($exe, 'Append'); $f.Write((New-Object byte[] 200000), 0, 200000); $f.Close()
+          $m = Get-Content dist\manifest.json -Raw | ConvertFrom-Json
+          $good = $m.windows.sha256
+          $m.windows.version_code = $next
+          $m.windows.url = "http://127.0.0.1:8798/beta-v$next/LootLaunchGame-$next.exe"
+          $m.windows.sha256 = (Get-FileHash $exe).Hash.ToLower()
+          $m.windows.size = (Get-Item $exe).Length
+          [IO.File]::WriteAllText("$srv\manifest.json", ($m | ConvertTo-Json -Depth 10 -Compress))
+          Set-Content (Join-Path $dir 'override.cfg') "[rendering]`nrenderer/rendering_method=`"gl_compatibility`"`ngl_compatibility/fallback_to_angle=true`n"
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8798', '--bind', '127.0.0.1' -WorkingDirectory $srv -PassThru -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'srv-crash.log')
+          Start-Sleep 2
+          $env:LOOT_LAUNCH_UPDATE_TEST_BASE = 'http://127.0.0.1:8798'
+          foreach ($round in 1, 2) {
+            $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
+            $done = $l.WaitForExit(240000)
+            Start-Sleep 3
+            Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+            if (-not $done) { $l.Kill(); throw "launcher did not finish (round $round)" }
+            if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne $env:CODE) { throw "crashing build stayed installed (round $round)" }
+            if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash.ToLower() -ne $good) { throw "previous game not restored (round $round)" }
+            if ((Get-Content (Join-Path $dir 'rejected.version')).Trim() -ne "$next") { throw 'crashing version not marked as rejected' }
+          }
+          Stop-Process $server.Id -Force
+          Remove-Item (Join-Path $dir 'override.cfg')
+          'PASS rollback (crashing build restored and not offered again)'
+
       - name: Uninstall keeps save data
         shell: pwsh
         run: |
