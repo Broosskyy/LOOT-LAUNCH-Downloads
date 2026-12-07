@@ -1,0 +1,90 @@
+# LOOT LAUNCH – automatic releases from the single live branch.
+#
+# Every 30 minutes (free: public repository) this checks the live branch of the private
+# source repository. If it has new commits since the published release that change the
+# native clients, it starts "Release (manual)" (release.yml) for exactly that commit:
+# build, regression and real-Windows tests, signing, server compatibility check, then
+# draft -> verify -> latest. Any failed check leaves the last good release untouched.
+#
+# Skipped (no build): only docs/*.md, server-, Supabase- or website changes (they are
+# not part of the native clients), a release already running, or a commit whose release
+# already failed (the next commit retries). Manual start: Actions -> Auto release -> Run.
+#
+# Security: read-only deploy key from environment "source" (main only), no Android key,
+# GITHUB_TOKEN only reads and dispatches release.yml. Checks: scripts/check_release_workflow.py
+name: Auto release (live branch)
+on:
+  schedule:
+    - cron: '17,47 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+env:
+  SOURCE_REPO: 'Broosskyy/LOOT-LAUNCH'
+  LIVE_BRANCH: 'integration/loot-launch-beta-party-run-20261123'
+
+jobs:
+  decide:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: source
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Skip while a release is running
+        id: busy
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          n="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --limit 20 --json status --jq '[.[]|select(.status!="completed")]|length')"
+          echo "running=$n" >> "$GITHUB_OUTPUT"
+          if [[ "$n" != "0" ]]; then echo "A release is running - next check in 30 minutes"; fi
+
+      - name: Read the live branch (read-only deploy key, history only)
+        if: steps.busy.outputs.running == '0'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: ${{ env.SOURCE_REPO }}
+          ref: ${{ env.LIVE_BRANCH }}
+          ssh-key: ${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}
+          token: ${{ secrets.LOOT_SOURCE_READ_TOKEN || github.token }}
+          persist-credentials: false
+          path: src
+          fetch-depth: 0
+          filter: blob:none
+          sparse-checkout: updates
+
+      - name: Decide and start the release
+        if: steps.busy.outputs.running == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          head="$(git -C src rev-parse HEAD)"
+          last=""
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json --dir "$RUNNER_TEMP/latest" > /dev/null 2>&1; then
+            last="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('commit',''))" "$RUNNER_TEMP/latest/manifest.json")"
+          fi
+          echo "Live branch $head, published release built from ${last:-none}"
+          if [[ "$head" == "$last" ]]; then echo "Nothing new"; exit 0; fi
+          if [[ -n "$last" ]] && git -C src cat-file -e "$last^{commit}" 2>/dev/null; then
+            relevant="$(git -C src diff --name-only "$last" "$head" | grep -vE '^(docs/|server/|supabase/|site/)|\.md$' || true)"
+            if [[ -z "$relevant" ]]; then echo "Only docs/server/website changes - no client build"; exit 0; fi
+            echo "Client-relevant files changed: $(wc -l <<<"$relevant")"
+          fi
+          failed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --limit 100 --json displayTitle,conclusion \
+            --jq "[.[]|select(.conclusion==\"failure\" and (.displayTitle|contains(\"$head\")))]|length")"
+          if [[ "$failed" != "0" ]]; then echo "The release of $head already failed - waiting for the next commit"; exit 0; fi
+          printf -v notes 'Automatische Closed-Beta aus %s.' "${head:0:12}"
+          gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f version_code=auto -f source_ref="$head" \
+            -f android=true -f dry_run=false -f real_key=false -f notes="$notes"
+          echo "Release started for $head"

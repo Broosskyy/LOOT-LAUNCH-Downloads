@@ -1,14 +1,15 @@
 # LOOT LAUNCH – build, test on real Windows, sign and publish a native beta.
 #
-# Runs ONLY when started by hand (Actions tab / GitHub app / API) from main; never on
-# push or pull requests. Public repository: GitHub-hosted runners are free here, and
-# EVERYTHING it prints or uploads is public. Security design: docs/RELEASE_SECURITY.md
+# Started from main by auto-release.yml (new client changes on the live branch) or by
+# hand (Actions tab / GitHub app / API); never on push or pull requests. Public
+# repository: GitHub-hosted runners are free here, and EVERYTHING it prints or uploads
+# is public. Security design: docs/RELEASE_SECURITY.md
 #
 #   build         env "source"  (deploy key, main only)  private source on the runner only;
 #                 all tool output goes to private files, the log shows fixed status lines
 #   windows-test  no secrets    silent install, registry/shortcuts, headless start,
 #                               launcher update + checksum, uninstall keeps saves
-#   sign          env "release" (owner approval, main only)  the ONLY job with the Android
+#   sign          env "release" (main only, no PR/fork access)  the ONLY job with the Android
 #                 key; runs no build output and no source code, checksum-pinned apksigner
 #   publish       env "source"  manifest from the tested commit, draft -> verify -> latest
 #   cleanup       deletes this run's artifacts (always)
@@ -26,7 +27,7 @@
 #          environment "release": LOOT_ANDROID_KEYSTORE_BASE64, _PASSWORD, LOOT_ANDROID_KEY_ALIAS
 # Safety checks for this file: python3 scripts/check_release_workflow.py
 name: Release (manual)
-run-name: "${{ inputs.dry_run && 'Dry run' || 'Release' }} ${{ inputs.version_code }}"
+run-name: "${{ inputs.dry_run && 'Dry run' || 'Release' }} ${{ inputs.version_code }} @ ${{ inputs.source_ref }}"
 on:
   workflow_dispatch:
     inputs:
@@ -85,6 +86,7 @@ jobs:
     outputs:
       commit: ${{ steps.src.outputs.commit }}
       code: ${{ steps.check.outputs.code }}
+      protocol: ${{ steps.src.outputs.protocol }}
     steps:
       - name: Check version code
         id: check
@@ -121,7 +123,13 @@ jobs:
       - name: Record source commit
         id: src
         working-directory: src
-        run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: |
+          set -euo pipefail
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          proto="$(grep -oE '^const PROTOCOL := [0-9]+' scripts/game/autoload/net.gd | grep -oE '[0-9]+$')"
+          [[ "$proto" =~ ^[0-9]+$ ]] || { echo "::error::client protocol not found"; exit 1; }
+          echo "protocol=$proto" >> "$GITHUB_OUTPUT"
+          echo "Client protocol $proto"
 
       - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
@@ -461,6 +469,28 @@ jobs:
         with:
           name: android-signed
           path: dist
+
+      # Browser and server are deployed separately (Vercel, Supabase, Render). Clients are
+      # published only if the live game server accepts their protocol, so a release can
+      # never ship ahead of the server it needs.
+      - name: Live server compatibility
+        env:
+          PROTO: ${{ needs.build.outputs.protocol }}
+          HEALTH_URL: 'https://wzzqrjrqtttrxzsrmbhk.supabase.co/functions/v1/loot-target-preview/health'
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 4 --retry-delay 5 -o "$RUNNER_TEMP/health.json" "$HEALTH_URL"
+          python3 - "$PROTO" "$RUNNER_TEMP/health.json" <<'PY'
+          import json, sys
+          client = int(sys.argv[1]); h = json.load(open(sys.argv[2]))
+          server, minimum = int(h.get("protocol", 1)), int(h.get("min_protocol", 0))
+          print(f"Client protocol {client}, live server protocol {server}, minimum {minimum}")
+          problem = ("live game server is not ready" if h.get("game_ready") is not True else
+                     "client and live server protocol do not match" if not minimum <= client <= server else "")
+          if problem:
+              print(f"::error::{problem} - release held, the last release stays live")
+              sys.exit(1)
+          PY
 
       - name: Final manifest and checksums
         run: |

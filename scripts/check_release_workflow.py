@@ -54,7 +54,7 @@ for name in ("build", "sign", "publish"):
 check(jobs["build"].get("environment") == "source" and jobs["publish"].get("environment") == "source",
       "deploy key only via environment 'source' (build, publish)")
 check(jobs["sign"].get("environment") == "${{ inputs.dry_run && !inputs.real_key && 'dry-run' || 'release' }}",
-      "sign job uses environment 'release' (owner approval) unless a dry run without the real key")
+      "sign job uses environment 'release' (main only) unless a dry run without the real key")
 check(jobs["sign"]["needs"] == ["build", "windows-test"], "signing starts only after build and Windows tests")
 check(jobs["publish"]["needs"] == ["build", "windows-test", "sign"], "publish needs the approved sign job")
 check(jobs["cleanup"].get("if") == "always()", "artifact cleanup always runs")
@@ -137,6 +137,42 @@ check(not re.search(r"echo[^\n]*\$\{?KS_(PASS|B64|ALIAS)", s) and "set -x" not i
 check("--v1-signing-enabled false --v4-signing-enabled false" in s, "v2+v3 signature only")
 check("bom=$'\\xef\\xbb\\xbf'" in s and s.count('#"$bom"') == 3, "secrets stored from Windows (UTF-8 BOM, CRLF) are cleaned")
 check("exactly one signer" in s and "nothing signed" in s, "pinned certificate and single signer enforced")
+
+# --- compatibility with the live server ------------------------------------------------
+check("Live server compatibility" in text and "minimum <= client <= server" in text
+      and "release held" in text, "clients are published only if the live server accepts their protocol")
+pub_names = [s.get("name", "") for s in jobs["publish"]["steps"]]
+check(pub_names.index("Live server compatibility") < pub_names.index("Final manifest and checksums"),
+      "server compatibility is checked before anything is uploaded")
+
+# --- auto-release.yml: schedule only, no Android key, dispatches release.yml -------------
+AUTO = ROOT / ".github/workflows/auto-release.yml"
+atext = AUTO.read_text(encoding="utf-8")
+awf = yaml.load(atext, Loader=yaml.BaseLoader)
+check(set(awf["on"].keys()) == {"schedule", "workflow_dispatch"}, "auto release runs only on schedule or by hand")
+check(awf.get("permissions") == {"contents": "read"}, "auto release default token is read-only")
+check(set(awf["jobs"]) == {"decide"}, "auto release has a single decide job")
+ajob = awf["jobs"]["decide"]
+check(ajob.get("if") == "github.ref == 'refs/heads/main'" and ajob.get("environment") == "source",
+      "auto release reads the source only from main via environment 'source'")
+check(ajob.get("permissions") == {"contents": "read", "actions": "write"}, "auto release may only read and start workflows")
+check("LOOT_ANDROID_" not in atext and "-f real_key=false" in atext and "real_key=true" not in atext,
+      "auto release never touches the Android key itself")
+check(len(re.findall(r"gh workflow run (\S+)", atext)) == 1 and "gh workflow run release.yml" in atext,
+      "auto release only dispatches release.yml")
+check("-f dry_run=false" in atext and "-f version_code=auto" in atext and 'source_ref="$head"' in atext,
+      "auto release publishes exactly the checked commit with an automatic version code")
+check("already failed" in atext and "A release is running" in atext and "no client build" in atext,
+      "no duplicate, retry-loop or docs-only builds")
+for u in re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", atext, re.M):
+    name, _, ref = u.partition("@")
+    check(name in ALLOWED_ACTIONS and re.fullmatch(r"[0-9a-f]{40}", ref) is not None, f"auto: {u} pinned")
+for step in ajob["steps"]:
+    if step.get("run"):
+        check("${{" not in step["run"], f"auto: {step.get('name')}: no expression in the shell script")
+    if step.get("uses", "").startswith("actions/checkout"):
+        check(step["with"].get("persist-credentials") == "false" and step["with"].get("sparse-checkout") == "updates",
+              "auto: source checkout keeps no credentials and reads history only")
 
 print()
 if failures:
