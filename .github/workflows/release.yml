@@ -1,21 +1,26 @@
 # LOOT LAUNCH – build, test on real Windows, sign and publish a native beta.
 #
-# Runs ONLY when started by hand (Actions tab / GitHub app / API); never on push.
-# Public repository: GitHub-hosted runners are free here. The game source stays
-# in the PRIVATE repository and is read with a read-only deploy key.
+# Runs ONLY when started by hand (Actions tab / GitHub app / API) from main; never on
+# push or pull requests. Public repository: GitHub-hosted runners are free here, and
+# EVERYTHING it prints or uploads is public. Security design: docs/RELEASE_SECURITY.md
 #
-#   build         (ubuntu)  regression tests, Windows EXE + installer + ZIP, APK signed
-#                           with a throw-away key, Windows-only manifest
-#   windows-test  (windows) silent install, files/registry/shortcuts, headless game
-#                           start, launcher update + checksum, uninstall keeps saves
-#   publish       (ubuntu, environment "release")  the ONLY job that sees the official
-#                           Android key: re-sign, verify pinned certificate, manifest,
-#                           draft release -> verify assets -> latest -> verify public files
+#   build         env "source"  (deploy key, main only)  private source on the runner only;
+#                 all tool output goes to private files, the log shows fixed status lines
+#   windows-test  no secrets    silent install, registry/shortcuts, headless start,
+#                               launcher update + checksum, uninstall keeps saves
+#   sign          env "release" (owner approval, main only)  the ONLY job with the Android
+#                 key; runs no build output and no source code, checksum-pinned apksigner
+#   publish       env "source"  manifest from the tested commit, draft -> verify -> latest
+#   cleanup       deletes this run's artifacts (always)
 #
-# Secrets: LOOT_SOURCE_DEPLOY_KEY (repo), LOOT_ANDROID_KEYSTORE_BASE64,
-# LOOT_ANDROID_KEYSTORE_PASSWORD, LOOT_ANDROID_KEY_ALIAS (environment "release").
-# Logs are public: no step prints secrets, keys or source files.
+# dry_run=true : full build + tests, signing with a key generated inside the run, draft
+#                release created, verified and DELETED again. No real secret is read.
+#
+# Secrets: environment "source":  LOOT_SOURCE_DEPLOY_KEY (read-only deploy key)
+#          environment "release": LOOT_ANDROID_KEYSTORE_BASE64, _PASSWORD, LOOT_ANDROID_KEY_ALIAS
+# Safety checks for this file: python3 scripts/check_release_workflow.py
 name: Release (manual)
+run-name: "${{ inputs.dry_run && 'Dry run' || 'Release' }} ${{ inputs.version_code }}"
 on:
   workflow_dispatch:
     inputs:
@@ -29,7 +34,12 @@ on:
         default: 'integration/loot-launch-beta-party-run-20261123'
         type: string
       android:
-        description: 'Include the Android APK (needs the official key in environment "release")'
+        description: 'Include the Android APK'
+        required: true
+        default: true
+        type: boolean
+      dry_run:
+        description: 'Dry run: throw-away key, draft release deleted at the end (nothing published)'
         required: true
         default: true
         type: boolean
@@ -53,8 +63,12 @@ env:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    environment: source
+    permissions:
+      contents: read
     outputs:
       commit: ${{ steps.src.outputs.commit }}
       code: ${{ steps.check.outputs.code }}
@@ -66,7 +80,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [[ "$CODE" =~ ^[0-9]{6,10}$ ]] && (( CODE >= 100000 && CODE <= 2100000000 )) || { echo "::error::bad version code"; exit 1; }
+          if ! [[ "$CODE" =~ ^[0-9]{6,10}$ ]] || (( CODE < 100000 || CODE > 2100000000 )); then echo "::error::bad version code"; exit 1; fi
           if gh release view "beta-v$CODE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::beta-v$CODE already exists – published binaries are never replaced"; exit 1
           fi
@@ -75,7 +89,7 @@ jobs:
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
 
       - name: Check out private game source (read-only deploy key)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ inputs.source_ref }}
@@ -89,21 +103,21 @@ jobs:
         working-directory: src
         run: echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
         with:
           distribution: temurin
           java-version: '17'
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@67a3573c9a986a3f9c594539f4ab511d57bb3ce9 # v4.3.1
         with:
           dotnet-version: '8.0.x'
 
-      - name: Install Godot, export templates, NSIS, Android SDK settings
+      - name: Install Godot, export templates, NSIS, Android build-tools
         run: |
           set -euo pipefail
-          sudo apt-get install -y -qq nsis > /dev/null
+          sudo apt-get install -y -qq nsis > /dev/null 2>&1
           root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
-          yes | "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" --licenses > /dev/null || true
-          "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" "platform-tools" "build-tools;35.0.1" > /dev/null
+          yes | "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" --licenses > /dev/null 2>&1 || true
+          "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" "platform-tools" "build-tools;35.0.1" > /dev/null 2>&1
           base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION-stable"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$base/Godot_v$GODOT_VERSION-stable_linux.x86_64.zip"
           unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
@@ -119,12 +133,15 @@ jobs:
           echo "$root/build-tools/35.0.1" >> "$GITHUB_PATH"
           godot --version
 
+      # Public log: every tool's output goes to private files on the runner; only
+      # fixed status lines are printed. Logs are never uploaded.
       - name: Import project
         working-directory: src
         run: |
           set -euo pipefail
-          timeout 900 godot --headless --path . --import > "$RUNNER_TEMP/import.log" 2>&1 || { tail -n 40 "$RUNNER_TEMP/import.log"; exit 1; }
-          git status --porcelain --untracked-files=no | head -20
+          timeout 900 godot --headless --path . --import > "$RUNNER_TEMP/import.log" 2>&1 \
+            || { echo "::error::Godot import failed (details stay private on the runner)"; exit 1; }
+          echo "Import OK"
 
       - name: Build and test (tools/release/build_native_release.sh)
         working-directory: src
@@ -133,42 +150,61 @@ jobs:
           NOTES: ${{ inputs.notes }}
         run: |
           set -euo pipefail
-          # Throw-away key only for the export; publish re-signs with the official key.
-          pw="$(openssl rand -hex 24)"; export ANDROID_PRESIGN_PASSWORD="$pw"; echo "::add-mask::$pw"
+          # Throw-away key only for the export; the sign job re-signs with the official key.
+          pw="$(openssl rand -hex 24)"; echo "::add-mask::$pw"; export ANDROID_PRESIGN_PASSWORD="$pw"
           keytool -genkeypair -keystore "$RUNNER_TEMP/throwaway.p12" -storetype PKCS12 -alias throwaway -keyalg RSA \
             -keysize 2048 -validity 2 -dname "CN=LOOT LAUNCH CI THROWAWAY" -storepass:env ANDROID_PRESIGN_PASSWORD > /dev/null 2>&1
           export ANDROID_PRESIGN_KEYSTORE="$RUNNER_TEMP/throwaway.p12" ANDROID_PRESIGN_ALIAS=throwaway
           if [[ -n "$NOTES" ]]; then printf '%b\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
           else printf 'LOOT LAUNCH Beta %s\n' "$CODE" > "$RUNNER_TEMP/notes.md"; fi
-          out="$RUNNER_TEMP/out"
-          if ! tools/release/build_native_release.sh "$CODE" "$out" "$RUNNER_TEMP/notes.md"; then
-            for f in "$out"/*.log; do echo "== $(basename "$f")"; tail -n 40 "$f"; done
-            exit 1
+          out="$RUNNER_TEMP/out"; log="$RUNNER_TEMP/build.log"
+          status='^(== (crossplay target: Supabase.*|regression|windows|android.*)|test [a-z_]+ failed|staff client checks failed|Refusing: .*|bad version code|Android keystore is not .*)'
+          if ! tools/release/build_native_release.sh "$CODE" "$out" "$RUNNER_TEMP/notes.md" > "$log" 2>&1; then
+            grep -E "$status" "$log" | sed -E 's/ \(see .*\)$//' || true
+            echo "::error::build or regression tests failed (details stay private on the runner)"; exit 1
           fi
-          rm -f "$out"/*.idsig
-          aapt dump badging "$out/loot-launch-android-$CODE-unsigned.apk" | head -n 3
-          ( cd "$out" && sha256sum ./*.exe ./*.zip ./*.apk ./manifest.json )
-          mkdir -p "$RUNNER_TEMP/dist"
-          cp "$out"/LootLaunchGame-*.exe "$out"/LootLaunchSetup-*.exe "$out"/Loot-Launch-Windows-x64.zip \
-             "$out"/manifest.json "$out"/*-unsigned.apk "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/dist/"
+          grep -E "$status" "$log" || true
+          rm -f "$RUNNER_TEMP/throwaway.p12" "$out"/*.idsig
+          apk="$out/loot-launch-android-$CODE-unsigned.apk"
+          aapt dump badging "$apk" 2>/dev/null | grep -oE "^package: name='[a-z.]+' versionCode='[0-9]+'"
+          mkdir -p "$RUNNER_TEMP/win" "$RUNNER_TEMP/apk"
+          cp "$out/LootLaunchGame-$CODE.exe" "$out/LootLaunchSetup-$CODE.exe" "$out/Loot-Launch-Windows-x64.zip" \
+             "$out/manifest.json" "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/win/"
+          cp "$apk" "$RUNNER_TEMP/apk/"
+          (cd "$RUNNER_TEMP/win" && sha256sum ./*.exe ./*.zip ./manifest.json)
+          (cd "$RUNNER_TEMP/apk" && sha256sum ./*.apk)
 
-      - uses: actions/upload-artifact@v4
+      # Artifacts of a public repository are downloadable by signed-in users: they hold
+      # only the binaries that are published anyway (no source, no logs), live at most
+      # one day and are deleted by the cleanup job at the end of the run.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: release-build
-          path: ${{ runner.temp }}/dist
-          retention-days: 2
+          name: windows-build
+          path: ${{ runner.temp }}/win
+          retention-days: 1
           compression-level: 0
+          if-no-files-found: error
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.android
+        with:
+          name: android-unsigned
+          path: ${{ runner.temp }}/apk
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
 
   windows-test:
     needs: build
     runs-on: windows-latest
     timeout-minutes: 30
+    permissions:
+      contents: read
     env:
       CODE: ${{ needs.build.outputs.code }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-build
+          name: windows-build
           path: dist
 
       - name: Silent install (per user, no admin)
@@ -199,10 +235,11 @@ jobs:
           $log = Join-Path $env:RUNNER_TEMP 'game.log'
           $p = Start-Process (Join-Path $dir 'LootLaunchGame.exe') -ArgumentList '--headless', '--quit-after', '600', '--log-file', "`"$log`"" -PassThru
           if (-not $p.WaitForExit(180000)) { $p.Kill(); throw 'game did not quit within 180 s' }
-          if (Test-Path $log) { Get-Content $log -Tail 25 }
-          "exit code $($p.ExitCode)"
+          # The game log stays private on the runner; only counts are printed.
+          $errors = if (Test-Path $log) { @(Select-String -Path $log -Pattern 'SCRIPT ERROR|Parse Error').Count } else { -1 }
+          "exit code $($p.ExitCode), script errors $errors"
           if ($p.ExitCode -ne 0) { throw 'game exited with an error' }
-          if ((Test-Path $log) -and (Select-String -Path $log -Pattern 'SCRIPT ERROR|Parse Error' -Quiet)) { throw 'script errors at start' }
+          if ($errors -ne 0) { throw 'script errors at start (or no log written)' }
           'PASS headless start'
 
       - name: Launcher update with checksum (loopback test server)
@@ -219,7 +256,7 @@ jobs:
           Set-Content (Join-Path $dir 'installed.version') '100000'
           # Software renderer for the runner (no GPU), only for this test.
           Set-Content (Join-Path $dir 'override.cfg') "[rendering]`nrenderer/rendering_method=`"gl_compatibility`"`ngl_compatibility/fallback_to_angle=true`n"
-          $server = Start-Process python -ArgumentList '-m', 'http.server', '8799', '--bind', '127.0.0.1' -WorkingDirectory $srv -PassThru
+          $server = Start-Process python -ArgumentList '-m', 'http.server', '8799', '--bind', '127.0.0.1' -WorkingDirectory $srv -PassThru -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'srv.log')
           Start-Sleep 2
           $env:LOOT_LAUNCH_UPDATE_TEST_BASE = 'http://127.0.0.1:8799'
           $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
@@ -249,20 +286,89 @@ jobs:
           if (-not (Test-Path (Join-Path $save 'ci-keep.txt'))) { throw 'save data removed' }
           'PASS uninstall'
 
-  publish:
+  # Approval gate + signing. Starts only after every build and Windows test passed.
+  # Real runs use environment "release" (owner approval in the GitHub app, main only);
+  # nothing from the build is executed here and no source code is checked out.
+  sign:
     needs: [build, windows-test]
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: ${{ inputs.dry_run && 'dry-run' || 'release' }}
+    permissions:
+      contents: read
+    outputs:
+      signer: ${{ steps.sign.outputs.signer }}
+    env:
+      CODE: ${{ needs.build.outputs.code }}
+    steps:
+      - name: Check out the signing script (this repository, same commit)
+        if: inputs.android
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+          path: self
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.android
+        with:
+          name: android-unsigned
+          path: unsigned
+
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1
+        if: inputs.android
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Sign the APK (pinned certificate; dry run uses a throw-away key)
+        id: sign
+        if: inputs.android
+        env:
+          KS_B64: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEYSTORE_BASE64 || '' }}
+          KS_PASS: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEYSTORE_PASSWORD || '' }}
+          KS_ALIAS: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEY_ALIAS || '' }}
+          PIN: ${{ inputs.dry_run && 'dry-run' || env.PINNED_CERT }}
+        run: |
+          set -euo pipefail
+          mkdir -p signed
+          bash self/scripts/sign_apk.sh "unsigned/loot-launch-android-$CODE-unsigned.apk" "signed/loot-launch-android-$CODE.apk" "$PIN" \
+            | tee "$RUNNER_TEMP/sign.txt"
+          echo "signer=$(grep -oE 'signer [0-9a-f]{64}' "$RUNNER_TEMP/sign.txt" | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: inputs.android
+        with:
+          name: android-signed
+          path: signed
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Approved
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: echo "Release $CODE approved for publishing (dry run $DRY_RUN)"
+
+  publish:
+    needs: [build, windows-test, sign]
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    environment: release
+    environment: source
     permissions:
       contents: write
     env:
       CODE: ${{ needs.build.outputs.code }}
       COMMIT: ${{ needs.build.outputs.commit }}
+      SIGNER: ${{ needs.sign.outputs.signer }}
+      ANDROID: ${{ inputs.android }}
+      DRY_RUN: ${{ inputs.dry_run }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out the tested source commit (release tooling only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ needs.build.outputs.commit }}
@@ -272,72 +378,89 @@ jobs:
           fetch-depth: 1
           sparse-checkout: updates
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: release-build
+          name: windows-build
           path: dist
-
-      - uses: actions/setup-java@v4
-        if: ${{ inputs.android }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        if: inputs.android
         with:
-          distribution: temurin
-          java-version: '17'
-
-      - name: Sign the APK with the official release key (pinned certificate)
-        if: ${{ inputs.android }}
-        env:
-          KS_B64: ${{ secrets.LOOT_ANDROID_KEYSTORE_BASE64 }}
-          KS_PASS_RAW: ${{ secrets.LOOT_ANDROID_KEYSTORE_PASSWORD }}
-          KS_ALIAS_RAW: ${{ secrets.LOOT_ANDROID_KEY_ALIAS }}
-        run: |
-          set -euo pipefail
-          [[ -n "$KS_B64" && -n "$KS_PASS_RAW" && -n "$KS_ALIAS_RAW" ]] || { echo "::error::Android key secrets missing in environment 'release'"; exit 1; }
-          export KS_PASS="$(printf '%s' "$KS_PASS_RAW" | tr -d '\r\n')"; alias="$(printf '%s' "$KS_ALIAS_RAW" | tr -d '\r\n')"
-          ks="$RUNNER_TEMP/release.ks"; umask 077
-          printf '%s' "$KS_B64" | tr -d '\r\n ' | base64 --decode > "$ks"
-          keytool -exportcert -keystore "$ks" -storepass:env KS_PASS -alias "$alias" -file "$RUNNER_TEMP/cert.der" > /dev/null
-          [[ "$(sha256sum "$RUNNER_TEMP/cert.der" | cut -d' ' -f1)" == "$PINNED_CERT" ]] || { rm -f "$ks"; echo "::error::not the pinned release certificate"; exit 1; }
-          signer="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -n1)apksigner"
-          "$signer" sign --ks "$ks" --ks-key-alias "$alias" --ks-pass env:KS_PASS --key-pass env:KS_PASS \
-            --v1-signing-enabled false --v4-signing-enabled false \
-            --out "dist/loot-launch-android-$CODE.apk" "dist/loot-launch-android-$CODE-unsigned.apk"
-          rm -f "$ks"
-          certs="$("$signer" verify --print-certs "dist/loot-launch-android-$CODE.apk")"
-          [[ "$(grep -c 'certificate SHA-256 digest' <<<"$certs")" == 1 ]] && grep -q "certificate SHA-256 digest: $PINNED_CERT" <<<"$certs" \
-            || { echo "::error::APK signature check failed"; exit 1; }
-          echo "APK signed with the pinned release certificate"
+          name: android-signed
+          path: dist
 
       - name: Final manifest and checksums
         run: |
           set -euo pipefail
           args=(--version "$CODE" --windows "dist/LootLaunchGame-$CODE.exe" --installer "dist/LootLaunchSetup-$CODE.exe"
                 --commit "$COMMIT" --changelog dist/notes.md --out dist/manifest.json)
-          if [[ "${{ inputs.android }}" == "true" ]]; then args+=(--android "dist/loot-launch-android-$CODE.apk"); fi
-          python3 src/updates/build_manifest.py "${args[@]}"
-          rm -f dist/*-unsigned.apk
-          (cd dist && sha256sum ./*.exe ./*.zip ./manifest.json $(ls ./*.apk 2>/dev/null) > SHA256SUMS && cat SHA256SUMS)
+          if [[ "$ANDROID" == "true" ]]; then
+            expected="$PINNED_CERT"
+            if [[ "$DRY_RUN" == "true" ]]; then
+              # Dry run only: the runner-local copy accepts the throw-away certificate.
+              [[ "$SIGNER" =~ ^[0-9a-f]{64}$ && "$SIGNER" != "$PINNED_CERT" ]] || { echo "::error::dry-run signer missing"; exit 1; }
+              expected="$SIGNER"
+              python3 -c "import json,sys; p='src/updates/release_channel.json'; d=json.load(open(p)); d['android_signer_sha256']=sys.argv[1]; json.dump(d,open(p,'w'),indent=2)" "$SIGNER"
+            fi
+            # Independent check (second implementation) before anything is published.
+            python3 -c "import sys; sys.path.insert(0,'src/updates'); from apk_signer import signer_cert_sha256 as s; assert s(sys.argv[1])==sys.argv[2]" \
+              "dist/loot-launch-android-$CODE.apk" "$expected"
+            echo "APK signer verified: $expected"
+            args+=(--android "dist/loot-launch-android-$CODE.apk")
+          fi
+          python3 src/updates/build_manifest.py "${args[@]}" > /dev/null
+          shopt -s nullglob
+          (cd dist && sha256sum ./*.exe ./*.zip ./manifest.json ./*.apk > SHA256SUMS && cat SHA256SUMS)
 
-      - name: Publish draft, verify, then make it the latest release
+      - name: Publish draft, verify, then make it the latest release (dry run deletes the draft)
         run: |
           set -euo pipefail
-          tag="beta-v$CODE"
-          assets=(dist/LootLaunchGame-$CODE.exe dist/LootLaunchSetup-$CODE.exe dist/Loot-Launch-Windows-x64.zip dist/manifest.json dist/SHA256SUMS)
+          if [[ "$DRY_RUN" == "true" ]]; then tag="dryrun-$GITHUB_RUN_ID-$CODE"; else tag="beta-v$CODE"; fi
+          assets=("dist/LootLaunchGame-$CODE.exe" "dist/LootLaunchSetup-$CODE.exe" dist/Loot-Launch-Windows-x64.zip dist/manifest.json dist/SHA256SUMS)
           platforms="Windows x64"
-          if [[ "${{ inputs.android }}" == "true" ]]; then assets=(dist/loot-launch-android-$CODE.apk "${assets[@]}"); platforms="Android ARM64 und Windows x64"; fi
+          if [[ "$ANDROID" == "true" ]]; then assets=("dist/loot-launch-android-$CODE.apk" "${assets[@]}"); platforms="Android ARM64 und Windows x64"; fi
           { echo "LOOT LAUNCH Beta $CODE – $platforms."; echo; cat dist/notes.md; echo
             echo "Windows: LootLaunchSetup-$CODE.exe installieren (Startmenü, Desktop, Deinstallation); Updates kommen automatisch beim Start."
             echo "Android: APK öffnen und Installation bestätigen; künftige Updates direkt im Spiel."; } > "$RUNNER_TEMP/body.md"
-          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --title "LOOT LAUNCH Beta $CODE" --notes-file "$RUNNER_TEMP/body.md"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            trap 'gh release delete "$tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag > /dev/null 2>&1 || true' EXIT
+          fi
+          gh release create "$tag" "${assets[@]}" --repo "$GITHUB_REPOSITORY" --draft --title "LOOT LAUNCH Beta $CODE" --notes-file "$RUNNER_TEMP/body.md" > /dev/null
           remote="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[]|"\(.name) \(.size)"')"
           for a in "${assets[@]}"; do
             grep -qx "$(basename "$a") $(stat -c%s "$a")" <<<"$remote" || { echo "::error::asset $(basename "$a") incomplete – release stays a draft"; exit 1; }
           done
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest
+          echo "Draft $tag complete (${#assets[@]} assets)"
+          if [[ "$DRY_RUN" == "true" ]]; then
+            mkdir -p "$RUNNER_TEMP/back"
+            gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/back" --pattern manifest.json --pattern SHA256SUMS
+            cmp "$RUNNER_TEMP/back/manifest.json" dist/manifest.json
+            cmp "$RUNNER_TEMP/back/SHA256SUMS" dist/SHA256SUMS
+            echo "DRY RUN OK: draft verified and deleted - nothing was published"
+            exit 0
+          fi
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft=false --prerelease=false --latest > /dev/null
           sleep 10
           curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/latest/download/manifest.json" -o "$RUNNER_TEMP/public.json"
           cmp "$RUNNER_TEMP/public.json" dist/manifest.json && echo "Public manifest matches"
-          if [[ "${{ inputs.android }}" == "true" ]]; then
+          if [[ "$ANDROID" == "true" ]]; then
             curl -fsSL --retry 5 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/loot-launch-android-$CODE.apk" -o "$RUNNER_TEMP/public.apk"
             python3 -c "import sys; sys.path.insert(0,'src/updates'); from apk_signer import signer_cert_sha256 as s; assert s(sys.argv[1])==sys.argv[2]; print('Public APK signer verified')" "$RUNNER_TEMP/public.apk" "$PINNED_CERT"
           fi
           echo "Published https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag"
+
+  cleanup:
+    needs: [build, windows-test, sign, publish]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Delete this run's artifacts
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '.artifacts[].id')"
+          for id in $ids; do gh api -X DELETE "repos/$GITHUB_REPOSITORY/actions/artifacts/$id"; done
+          echo "Deleted $(wc -w <<<"$ids") artifact(s)"

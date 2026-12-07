@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Static safety checks for .github/workflows/release.yml and scripts/sign_apk.sh.
+
+The downloads repository is PUBLIC: its workflow logs and artifacts are public.
+These checks lock in the security design (docs/RELEASE_SECURITY.md) so that a later
+edit cannot silently weaken it. Run before every change to the release workflow:
+
+    python3 scripts/check_release_workflow.py      (exit 0 = all checks passed)
+"""
+from __future__ import annotations
+
+import re
+import sys
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parent.parent
+WF = ROOT / ".github/workflows/release.yml"
+SIGN = ROOT / "scripts/sign_apk.sh"
+
+ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/download-artifact",
+                   "actions/setup-java", "actions/setup-dotnet"}
+KEY_SECRETS = {"LOOT_ANDROID_KEYSTORE_BASE64", "LOOT_ANDROID_KEYSTORE_PASSWORD", "LOOT_ANDROID_KEY_ALIAS"}
+JOB_PERMISSIONS = {
+    "build": {"contents": "read"},
+    "windows-test": {"contents": "read"},
+    "sign": {"contents": "read"},
+    "publish": {"contents": "write"},
+    "cleanup": {"actions": "write"},
+}
+
+failures: list[str] = []
+
+
+def check(cond: bool, msg: str) -> None:
+    print(("PASS " if cond else "FAIL ") + msg)
+    if not cond:
+        failures.append(msg)
+
+
+text = WF.read_text(encoding="utf-8")
+wf = yaml.load(text, Loader=yaml.BaseLoader)  # BaseLoader: "on" stays a string key
+jobs = wf["jobs"]
+
+# --- triggers / global ----------------------------------------------------------
+check(list(wf["on"].keys()) == ["workflow_dispatch"], "only workflow_dispatch triggers the workflow")
+check(wf.get("permissions") == {"contents": "read"}, "default token permission is contents: read")
+check(set(jobs) == set(JOB_PERMISSIONS), "jobs are exactly build, windows-test, sign, publish, cleanup")
+for name, perms in JOB_PERMISSIONS.items():
+    check(jobs[name].get("permissions") == perms, f"job {name} has only {perms}")
+for name in ("build", "sign", "publish"):
+    check(jobs[name].get("if") == "github.ref == 'refs/heads/main'", f"job {name} runs only from main")
+check(jobs["build"].get("environment") == "source" and jobs["publish"].get("environment") == "source",
+      "deploy key only via environment 'source' (build, publish)")
+check(jobs["sign"].get("environment") == "${{ inputs.dry_run && 'dry-run' || 'release' }}",
+      "sign job uses environment 'release' (owner approval) unless dry run")
+check(jobs["sign"]["needs"] == ["build", "windows-test"], "signing starts only after build and Windows tests")
+check(jobs["publish"]["needs"] == ["build", "windows-test", "sign"], "publish needs the approved sign job")
+check(jobs["cleanup"].get("if") == "always()", "artifact cleanup always runs")
+
+# --- actions: GitHub-owned only, pinned to full commit SHAs ------------------------
+uses = re.findall(r"^\s*(?:-\s*)?uses:\s*(\S+)", text, re.M)
+check(bool(uses), "workflow uses actions")
+for u in uses:
+    name, _, ref = u.partition("@")
+    check(name in ALLOWED_ACTIONS and re.fullmatch(r"[0-9a-f]{40}", ref) is not None,
+          f"{u} is a GitHub-owned action pinned to a commit SHA")
+check("actions/cache" not in text and not re.search(r"^\s*cache:", text, re.M), "no caches")
+
+# --- steps -------------------------------------------------------------------------
+for jname, job in jobs.items():
+    for step in job.get("steps", []):
+        label = f"{jname}: {step.get('name') or step.get('uses')}"
+        run = step.get("run", "")
+        if run:
+            check("${{" not in run, f"{label}: no expression interpolated into the shell script")
+            check(not re.search(r"\bset -x\b|\bset -o xtrace\b", run), f"{label}: no shell tracing")
+            check(not re.search(r"\btail\b|\bcat \"?\$(log|RUNNER_TEMP/[a-z_]+\.log)", run),
+                  f"{label}: no log contents printed")
+        w = step.get("with", {})
+        if step.get("uses", "").startswith("actions/checkout"):
+            check(w.get("persist-credentials") == "false", f"{label}: credentials not persisted")
+            if "ssh-key" in w:
+                check(jname in ("build", "publish") and w["ssh-key"] == "${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}",
+                      f"{label}: deploy key only in build/publish checkouts")
+        if step.get("uses", "").startswith("actions/upload-artifact"):
+            check(w.get("retention-days") == "1", f"{label}: artifact kept at most 1 day")
+            check(w.get("path") in ("${{ runner.temp }}/win", "${{ runner.temp }}/apk", "signed"),
+                  f"{label}: artifact holds only release binaries")
+
+# Secrets: the Android key only in the sign step, the deploy key only in checkouts.
+for secret in KEY_SECRETS:
+    where = [j for j, job in jobs.items() if f"secrets.{secret}" in yaml.dump(job)]
+    check(where == ["sign"], f"{secret} referenced only in job sign")
+sign_steps = [s for s in jobs["sign"]["steps"] if any(k in yaml.dump(s) for k in KEY_SECRETS)]
+check(len(sign_steps) == 1 and sign_steps[0].get("id") == "sign", "Android key reaches exactly one step")
+for k in KEY_SECRETS:
+    check(f"!inputs.dry_run && secrets.{k}" in text, f"{k} is not read in dry runs")
+check(len(re.findall(r"secrets\.LOOT_SOURCE_DEPLOY_KEY", text)) == 2, "deploy key referenced exactly twice")
+check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_ANDROID_)", text), "no other secrets used")
+
+# Sign job: no private source, nothing from the build is executed.
+sign_dump = yaml.dump(jobs["sign"])
+check("SOURCE_REPO" not in sign_dump and "ssh-key" not in sign_dump, "sign job never checks out the private source")
+check(not re.search(r"\b(python3?|godot|chmod|\./unsigned|unsigned/[^\" ]*\.sh)\b", sign_dump),
+      "sign job executes no build output")
+
+# --- dry run ------------------------------------------------------------------------
+check(jobs["sign"]["steps"][3]["env"]["PIN"] == "${{ inputs.dry_run && 'dry-run' || env.PINNED_CERT }}",
+      "dry run signs with a throw-away key, real runs with the pinned certificate")
+check("trap 'gh release delete" in text and "DRY RUN OK" in text, "dry run deletes its draft release")
+check(wf["on"]["workflow_dispatch"]["inputs"]["dry_run"]["default"] == "true", "dry run is the default")
+
+# --- sign_apk.sh ------------------------------------------------------------------------
+s = SIGN.read_text(encoding="utf-8")
+check("5993499f3229a021b89f87088c57242aeefaa62316bf3d69da7de40bfd5350f1" in s
+      and "00ef9948f843fe395d2440ae3ef41405b8040a6d5d46493bd1902ac0ee6deae7" in s,
+      "apksigner from Google build-tools 35.0.1, zip and jar checksum-pinned")
+check("--ks-pass env:KS_PASS --key-pass env:KS_PASS" in s and "-storepass:env KS_PASS" in s,
+      "passwords only via environment variables")
+check(not re.search(r"(storepass|keypass|ks-pass|key-pass)[: ]+(?!env)", s), "no password on a command line")
+check("trap 'rm -rf \"$tmp\"' EXIT" in s and "umask 077" in s, "keystore in a private temp dir, always deleted")
+check(not re.search(r"echo[^\n]*\$\{?KS_(PASS|B64|ALIAS)", s) and "set -x" not in s, "secrets never printed")
+check("--v1-signing-enabled false --v4-signing-enabled false" in s, "v2+v3 signature only")
+check("exactly one signer" in s and "nothing signed" in s, "pinned certificate and single signer enforced")
+
+print()
+if failures:
+    print(f"{len(failures)} check(s) FAILED")
+    sys.exit(1)
+print("All release workflow safety checks passed")
