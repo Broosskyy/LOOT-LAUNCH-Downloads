@@ -188,7 +188,7 @@ jobs:
           if [[ -n "$NOTES" ]]; then printf '%b\n' "$NOTES" > "$RUNNER_TEMP/notes.md"
           else printf 'LOOT LAUNCH Beta %s\n' "$CODE" > "$RUNNER_TEMP/notes.md"; fi
           out="$RUNNER_TEMP/out"; log="$RUNNER_TEMP/build.log"
-          status='^(== (crossplay target: Supabase.*|regression|windows|android.*)|test [a-z_]+ failed|staff client checks failed|Refusing: .*|bad version code|Android keystore is not .*)'
+          status='^(== (crossplay target: Supabase.*|regression|windows|android.*)|test [a-z_]+ failed|  FAIL  .*|SCRIPT ERROR.*|staff client checks failed|Refusing: .*|bad version code|Android keystore is not .*)'
           if ! tools/release/build_native_release.sh "$CODE" "$out" "$RUNNER_TEMP/notes.md" > "$log" 2>&1; then
             grep -E "$status" "$log" | sed -E 's/ \(see .*\)$//' || true
             echo "::error::build or regression tests failed (details stay private on the runner)"; exit 1
