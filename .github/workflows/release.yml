@@ -294,7 +294,7 @@ jobs:
           [IO.File]::WriteAllText("$srv\manifest.json", ($bad | ConvertTo-Json -Depth 10 -Compress))
           $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
           $done = $l.WaitForExit(240000)
-          Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+          $t0 = Get-Date; do { $g = @(Get-Process LootLaunchGame -ErrorAction SilentlyContinue); foreach ($x in $g) { try { $x.Kill() } catch {}; [void]$x.WaitForExit(30000) }; Start-Sleep 1 } while ($g.Count -gt 0 -and ((Get-Date) - $t0).TotalSeconds -lt 60)  # game fully gone, exe unlocked
           if (-not $done) { $l.Kill(); throw 'launcher did not finish on a manipulated release' }
           if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne '100000') { throw 'manipulated update was installed' }
           if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash -ne $before) { throw 'game changed by a manipulated update' }
@@ -304,7 +304,7 @@ jobs:
           [IO.File]::WriteAllText("$srv\manifest.json", ($m | ConvertTo-Json -Depth 10 -Compress))
           $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
           $done = $l.WaitForExit(240000)
-          Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+          $t0 = Get-Date; do { $g = @(Get-Process LootLaunchGame -ErrorAction SilentlyContinue); foreach ($x in $g) { try { $x.Kill() } catch {}; [void]$x.WaitForExit(30000) }; Start-Sleep 1 } while ($g.Count -gt 0 -and ((Get-Date) - $t0).TotalSeconds -lt 60)  # game fully gone, exe unlocked
           if (-not $done) { $l.Kill(); Get-ChildItem $dir | Format-Table Name, Length | Out-String | Write-Host; throw 'launcher did not finish (dialog shown?)' }
           Stop-Process $server.Id -Force
           Remove-Item (Join-Path $dir 'override.cfg')
@@ -342,7 +342,7 @@ jobs:
             $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
             $done = $l.WaitForExit(240000)
             Start-Sleep 3
-            Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+            $t0 = Get-Date; do { $g = @(Get-Process LootLaunchGame -ErrorAction SilentlyContinue); foreach ($x in $g) { try { $x.Kill() } catch {}; [void]$x.WaitForExit(30000) }; Start-Sleep 1 } while ($g.Count -gt 0 -and ((Get-Date) - $t0).TotalSeconds -lt 60)  # game fully gone, exe unlocked
             if (-not $done) { $l.Kill(); throw "launcher did not finish (round $round)" }
             if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne $env:CODE) { throw "crashing build stayed installed (round $round)" }
             if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash.ToLower() -ne $good) { throw "previous game not restored (round $round)" }

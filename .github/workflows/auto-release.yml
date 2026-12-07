@@ -8,7 +8,7 @@
 #
 # Skipped (no build): only docs/*.md, server-, Supabase- or website changes (they are
 # not part of the native clients), a release already running, or a commit whose release
-# already failed (the next commit retries). Manual start: Actions -> Auto release -> Run.
+# already failed with the same workflow version (a new commit or a workflow fix retries). Manual start: Actions -> Auto release -> Run.
 #
 # Security: read-only deploy key from environment "source" (main only), no Android key,
 # GITHUB_TOKEN only reads and dispatches release.yml. Checks: scripts/check_release_workflow.py
@@ -81,9 +81,9 @@ jobs:
             if [[ -z "$relevant" ]]; then echo "Only docs/server/website changes - no client build"; exit 0; fi
             echo "Client-relevant files changed: $(wc -l <<<"$relevant")"
           fi
-          failed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --limit 100 --json displayTitle,conclusion \
-            --jq "[.[]|select(.conclusion==\"failure\" and (.displayTitle|contains(\"$head\")))]|length")"
-          if [[ "$failed" != "0" ]]; then echo "The release of $head already failed - waiting for the next commit"; exit 0; fi
+          failed="$(gh run list --repo "$GITHUB_REPOSITORY" --workflow release.yml --limit 100 --json displayTitle,conclusion,headSha \
+            --jq "[.[]|select(.conclusion==\"failure\" and .headSha==\"$GITHUB_SHA\" and (.displayTitle|contains(\"$head\")))]|length")"
+          if [[ "$failed" != "0" ]]; then echo "The release of $head already failed with this workflow version - waiting for the next commit or workflow fix"; exit 0; fi
           printf -v notes 'Automatische Closed-Beta aus %s.' "${head:0:12}"
           gh workflow run release.yml --repo "$GITHUB_REPOSITORY" --ref main -f version_code=auto -f source_ref="$head" \
             -f android=true -f dry_run=false -f real_key=false -f notes="$notes"
