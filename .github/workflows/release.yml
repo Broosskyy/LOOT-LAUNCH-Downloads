@@ -16,7 +16,9 @@
 # dry_run=true : full build + tests, signing with a key generated inside the run, draft
 #                release created, verified and DELETED again. No real secret is read.
 #
-# Secrets: environment "source":  LOOT_SOURCE_DEPLOY_KEY (read-only deploy key)
+# Secrets: environment "source":  LOOT_SOURCE_DEPLOY_KEY (read-only deploy key, set by the PC setup) OR
+#                                  LOOT_SOURCE_READ_TOKEN (fine-grained token: LOOT-LAUNCH only, Contents read-only;
+#                                  can be created on a phone, see docs/RELEASE_SECURITY.md)
 #          environment "release": LOOT_ANDROID_KEYSTORE_BASE64, _PASSWORD, LOOT_ANDROID_KEY_ALIAS
 # Safety checks for this file: python3 scripts/check_release_workflow.py
 name: Release (manual)
@@ -94,6 +96,7 @@ jobs:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ inputs.source_ref }}
           ssh-key: ${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}
+          token: ${{ secrets.LOOT_SOURCE_READ_TOKEN || github.token }}
           persist-credentials: false
           path: src
           fetch-depth: 1
@@ -373,6 +376,7 @@ jobs:
           repository: ${{ env.SOURCE_REPO }}
           ref: ${{ needs.build.outputs.commit }}
           ssh-key: ${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}
+          token: ${{ secrets.LOOT_SOURCE_READ_TOKEN || github.token }}
           persist-credentials: false
           path: src
           fetch-depth: 1

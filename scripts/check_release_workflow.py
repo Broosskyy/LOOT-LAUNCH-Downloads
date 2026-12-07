@@ -82,8 +82,9 @@ for jname, job in jobs.items():
         if step.get("uses", "").startswith("actions/checkout"):
             check(w.get("persist-credentials") == "false", f"{label}: credentials not persisted")
             if "ssh-key" in w:
-                check(jname in ("build", "publish") and w["ssh-key"] == "${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}",
-                      f"{label}: deploy key only in build/publish checkouts")
+                check(jname in ("build", "publish") and w["ssh-key"] == "${{ secrets.LOOT_SOURCE_DEPLOY_KEY }}"
+                      and w.get("token") == "${{ secrets.LOOT_SOURCE_READ_TOKEN || github.token }}",
+                      f"{label}: source credentials (deploy key or read token) only in build/publish checkouts")
         if step.get("uses", "").startswith("actions/upload-artifact"):
             check(w.get("retention-days") == "1", f"{label}: artifact kept at most 1 day")
             check(w.get("path") in ("${{ runner.temp }}/win", "${{ runner.temp }}/apk", "signed"),
@@ -98,11 +99,12 @@ check(len(sign_steps) == 1 and sign_steps[0].get("id") == "sign", "Android key r
 for k in KEY_SECRETS:
     check(f"!inputs.dry_run && secrets.{k}" in text, f"{k} is not read in dry runs")
 check(len(re.findall(r"secrets\.LOOT_SOURCE_DEPLOY_KEY", text)) == 2, "deploy key referenced exactly twice")
-check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_ANDROID_)", text), "no other secrets used")
+check(len(re.findall(r"secrets\.LOOT_SOURCE_READ_TOKEN", text)) == 2, "read token referenced exactly twice")
+check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_SOURCE_READ_TOKEN|LOOT_ANDROID_)", text), "no other secrets used")
 
 # Sign job: no private source, nothing from the build is executed.
 sign_dump = yaml.dump(jobs["sign"])
-check("SOURCE_REPO" not in sign_dump and "ssh-key" not in sign_dump, "sign job never checks out the private source")
+check("SOURCE_REPO" not in sign_dump and "ssh-key" not in sign_dump and "LOOT_SOURCE_" not in sign_dump, "sign job never checks out the private source")
 check(not re.search(r"\b(python3?|godot|chmod|\./unsigned|unsigned/[^\" ]*\.sh)\b", sign_dump),
       "sign job executes no build output")
 
