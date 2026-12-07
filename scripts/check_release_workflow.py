@@ -53,8 +53,8 @@ for name in ("build", "sign", "publish"):
     check(jobs[name].get("if") == "github.ref == 'refs/heads/main'", f"job {name} runs only from main")
 check(jobs["build"].get("environment") == "source" and jobs["publish"].get("environment") == "source",
       "deploy key only via environment 'source' (build, publish)")
-check(jobs["sign"].get("environment") == "${{ inputs.dry_run && 'dry-run' || 'release' }}",
-      "sign job uses environment 'release' (owner approval) unless dry run")
+check(jobs["sign"].get("environment") == "${{ inputs.dry_run && !inputs.real_key && 'dry-run' || 'release' }}",
+      "sign job uses environment 'release' (owner approval) unless a dry run without the real key")
 check(jobs["sign"]["needs"] == ["build", "windows-test"], "signing starts only after build and Windows tests")
 check(jobs["publish"]["needs"] == ["build", "windows-test", "sign"], "publish needs the approved sign job")
 check(jobs["cleanup"].get("if") == "always()", "artifact cleanup always runs")
@@ -97,7 +97,8 @@ for secret in KEY_SECRETS:
 sign_steps = [s for s in jobs["sign"]["steps"] if any(k in yaml.dump(s) for k in KEY_SECRETS)]
 check(len(sign_steps) == 1 and sign_steps[0].get("id") == "sign", "Android key reaches exactly one step")
 for k in KEY_SECRETS:
-    check(f"!inputs.dry_run && secrets.{k}" in text, f"{k} is not read in dry runs")
+    check(f"(!inputs.dry_run || inputs.real_key) && secrets.{k}" in text,
+          f"{k} is read only in real runs or approved real-key dry runs")
 check(len(re.findall(r"secrets\.LOOT_SOURCE_DEPLOY_KEY", text)) == 2, "deploy key referenced exactly twice")
 check(len(re.findall(r"secrets\.LOOT_SOURCE_READ_TOKEN", text)) == 2, "read token referenced exactly twice")
 check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_SOURCE_READ_TOKEN|LOOT_ANDROID_)", text), "no other secrets used")
@@ -109,10 +110,18 @@ check(not re.search(r"\b(python3?|godot|chmod|\./unsigned|unsigned/[^\" ]*\.sh)\
       "sign job executes no build output")
 
 # --- dry run ------------------------------------------------------------------------
-check(jobs["sign"]["steps"][3]["env"]["PIN"] == "${{ inputs.dry_run && 'dry-run' || env.PINNED_CERT }}",
+check(jobs["sign"]["steps"][3]["env"]["PIN"] == "${{ inputs.dry_run && !inputs.real_key && 'dry-run' || env.PINNED_CERT }}",
       "dry run signs with a throw-away key, real runs with the pinned certificate")
 check("trap 'gh release delete" in text and "DRY RUN OK" in text, "dry run deletes its draft release")
-check(wf["on"]["workflow_dispatch"]["inputs"]["dry_run"]["default"] == "true", "dry run is the default")
+inputs = wf["on"]["workflow_dispatch"]["inputs"]
+check(inputs["dry_run"]["default"] == "true", "dry run is the default")
+check(inputs["real_key"]["default"] == "false", "real key is off by default")
+check(inputs["version_code"]["default"] == "auto", "version code is chosen automatically by default")
+check(re.fullmatch(r"[0-9a-f]{64}", wf["env"]["PINNED_CERT"]) is not None, "pinned certificate is a SHA-256")
+check('[[ "$SIGNER" == "$PINNED_CERT" ]]' in text and "source pins another certificate" in text,
+      "real-key APK must carry the pinned certificate, and the source must pin the same one")
+check("(( CODE > latest ))" in text and "already exists" in text, "version code is unique and increasing")
+check("PASS manipulated release rejected" in text, "launcher test rejects a manipulated release")
 
 # --- sign_apk.sh ------------------------------------------------------------------------
 s = SIGN.read_text(encoding="utf-8")

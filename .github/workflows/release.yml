@@ -15,6 +15,10 @@
 #
 # dry_run=true : full build + tests, signing with a key generated inside the run, draft
 #                release created, verified and DELETED again. No real secret is read.
+# dry_run=true + real_key=true : same, but the sign job uses environment "release" (owner
+#                approval) and the REAL key, so the pinned certificate is proven end to end.
+#                The draft is still deleted; nothing is published.
+# version_code=auto : next free code = latest published beta + 10 (first: FIRST_VERSION_CODE).
 #
 # Secrets: environment "source":  LOOT_SOURCE_DEPLOY_KEY (read-only deploy key, set by the PC setup) OR
 #                                  LOOT_SOURCE_READ_TOKEN (fine-grained token: LOOT-LAUNCH only, Contents read-only;
@@ -27,8 +31,9 @@ on:
   workflow_dispatch:
     inputs:
       version_code:
-        description: 'Version code (e.g. 100030); must be higher than the latest release'
+        description: 'Version code: "auto" (latest release + 10) or a number above the latest release'
         required: true
+        default: 'auto'
         type: string
       source_ref:
         description: 'Branch, tag or commit of Broosskyy/LOOT-LAUNCH'
@@ -44,6 +49,11 @@ on:
         description: 'Dry run: throw-away key, draft release deleted at the end (nothing published)'
         required: true
         default: true
+        type: boolean
+      real_key:
+        description: 'Dry run only: sign with the REAL release key (needs your approval); still nothing published'
+        required: true
+        default: false
         type: boolean
       notes:
         description: 'Release notes (optional; "\n" for new lines)'
@@ -61,7 +71,8 @@ concurrency:
 env:
   GODOT_VERSION: '4.7.2'
   SOURCE_REPO: 'Broosskyy/LOOT-LAUNCH'
-  PINNED_CERT: '91995448536f5266e1e0196b3360420826e607d195e1c624fa9c3662b969c7cb'
+  PINNED_CERT: '1e1e5889db55bf43324f5c043246dc3b7d5610b7fd8972d7ee46a4fa5e997404'
+  FIRST_VERSION_CODE: '100030'
 
 jobs:
   build:
@@ -82,11 +93,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          # Drafts count too, so two releases can never get the same number.
+          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '[.[].tagName|select(test("^beta-v[0-9]+$"))|ltrimstr("beta-v")|tonumber]|max // 0')"
+          [[ "$latest" =~ ^[0-9]+$ ]] || { echo "::error::could not read the latest release"; exit 1; }
+          if [[ "$CODE" == "auto" ]]; then
+            CODE=$(( latest >= FIRST_VERSION_CODE ? latest + 10 : FIRST_VERSION_CODE ))
+            echo "Automatic version code $CODE (latest release $latest)"
+          fi
           if ! [[ "$CODE" =~ ^[0-9]{6,10}$ ]] || (( CODE < 100000 || CODE > 2100000000 )); then echo "::error::bad version code"; exit 1; fi
           if gh release view "beta-v$CODE" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             echo "::error::beta-v$CODE already exists – published binaries are never replaced"; exit 1
           fi
-          latest="$(gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName --jq '[.[].tagName|select(startswith("beta-v"))|ltrimstr("beta-v")|tonumber]|max // 0')"
           (( CODE > latest )) || { echo "::error::version $CODE is not above the latest release $latest"; exit 1; }
           echo "code=$CODE" >> "$GITHUB_OUTPUT"
 
@@ -262,6 +279,21 @@ jobs:
           $server = Start-Process python -ArgumentList '-m', 'http.server', '8799', '--bind', '127.0.0.1' -WorkingDirectory $srv -PassThru -RedirectStandardError (Join-Path $env:RUNNER_TEMP 'srv.log')
           Start-Sleep 2
           $env:LOOT_LAUNCH_UPDATE_TEST_BASE = 'http://127.0.0.1:8799'
+          # 1) Manipulated release (wrong checksum): must be rejected, installed game untouched.
+          $before = (Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash
+          $bad = $m | ConvertTo-Json -Depth 10 | ConvertFrom-Json
+          $bad.windows.sha256 = ('0' * 64)
+          [IO.File]::WriteAllText("$srv\manifest.json", ($bad | ConvertTo-Json -Depth 10 -Compress))
+          $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
+          $done = $l.WaitForExit(240000)
+          Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
+          if (-not $done) { $l.Kill(); throw 'launcher did not finish on a manipulated release' }
+          if ((Get-Content (Join-Path $dir 'installed.version')).Trim() -ne '100000') { throw 'manipulated update was installed' }
+          if ((Get-FileHash (Join-Path $dir 'LootLaunchGame.exe')).Hash -ne $before) { throw 'game changed by a manipulated update' }
+          if (Test-Path (Join-Path $dir 'LootLaunchGame.exe.download')) { throw 'partial download left behind' }
+          'PASS manipulated release rejected'
+          # 2) Genuine release: fetch, verify, swap.
+          [IO.File]::WriteAllText("$srv\manifest.json", ($m | ConvertTo-Json -Depth 10 -Compress))
           $l = Start-Process (Join-Path $dir 'LootLaunch.exe') -PassThru
           $done = $l.WaitForExit(240000)
           Get-Process LootLaunchGame -ErrorAction SilentlyContinue | Stop-Process -Force
@@ -297,7 +329,7 @@ jobs:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: ${{ inputs.dry_run && 'dry-run' || 'release' }}
+    environment: ${{ inputs.dry_run && !inputs.real_key && 'dry-run' || 'release' }}
     permissions:
       contents: read
     outputs:
@@ -329,10 +361,10 @@ jobs:
         id: sign
         if: inputs.android
         env:
-          KS_B64: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEYSTORE_BASE64 || '' }}
-          KS_PASS: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEYSTORE_PASSWORD || '' }}
-          KS_ALIAS: ${{ !inputs.dry_run && secrets.LOOT_ANDROID_KEY_ALIAS || '' }}
-          PIN: ${{ inputs.dry_run && 'dry-run' || env.PINNED_CERT }}
+          KS_B64: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEYSTORE_BASE64 || '' }}
+          KS_PASS: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEYSTORE_PASSWORD || '' }}
+          KS_ALIAS: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEY_ALIAS || '' }}
+          PIN: ${{ inputs.dry_run && !inputs.real_key && 'dry-run' || env.PINNED_CERT }}
         run: |
           set -euo pipefail
           mkdir -p signed
@@ -352,7 +384,8 @@ jobs:
       - name: Approved
         env:
           DRY_RUN: ${{ inputs.dry_run }}
-        run: echo "Release $CODE approved for publishing (dry run $DRY_RUN)"
+          REAL_KEY: ${{ inputs.real_key }}
+        run: echo "Release $CODE approved for publishing (dry run $DRY_RUN, real key $REAL_KEY)"
 
   publish:
     needs: [build, windows-test, sign]
@@ -368,6 +401,7 @@ jobs:
       SIGNER: ${{ needs.sign.outputs.signer }}
       ANDROID: ${{ inputs.android }}
       DRY_RUN: ${{ inputs.dry_run }}
+      REAL_KEY: ${{ inputs.real_key }}
       GH_TOKEN: ${{ github.token }}
     steps:
       - name: Check out the tested source commit (release tooling only)
@@ -399,12 +433,16 @@ jobs:
                 --commit "$COMMIT" --changelog dist/notes.md --out dist/manifest.json)
           if [[ "$ANDROID" == "true" ]]; then
             expected="$PINNED_CERT"
-            if [[ "$DRY_RUN" == "true" ]]; then
+            if [[ "$DRY_RUN" == "true" && "$REAL_KEY" != "true" ]]; then
               # Dry run only: the runner-local copy accepts the throw-away certificate.
               [[ "$SIGNER" =~ ^[0-9a-f]{64}$ && "$SIGNER" != "$PINNED_CERT" ]] || { echo "::error::dry-run signer missing"; exit 1; }
               expected="$SIGNER"
               python3 -c "import json,sys; p='src/updates/release_channel.json'; d=json.load(open(p)); d['android_signer_sha256']=sys.argv[1]; json.dump(d,open(p,'w'),indent=2)" "$SIGNER"
+            else
+              [[ "$SIGNER" == "$PINNED_CERT" ]] || { echo "::error::APK signer is not the pinned release certificate"; exit 1; }
             fi
+            # The tested source must pin the same certificate, or the in-app updater rejects the APK.
+            python3 -c "import json,sys; assert json.load(open('src/updates/release_channel.json'))['android_signer_sha256']==sys.argv[1], 'source pins another certificate'" "$expected"
             # Independent check (second implementation) before anything is published.
             python3 -c "import sys; sys.path.insert(0,'src/updates'); from apk_signer import signer_cert_sha256 as s; assert s(sys.argv[1])==sys.argv[2]" \
               "dist/loot-launch-android-$CODE.apk" "$expected"

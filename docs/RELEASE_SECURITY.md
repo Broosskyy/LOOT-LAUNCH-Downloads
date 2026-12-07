@@ -19,6 +19,30 @@ Regeln (automatisch geprüft mit `python3 scripts/check_release_workflow.py`):
 - Secrets gelangen nur in den Job, der sie braucht. Passwörter laufen nur über Umgebungsvariablen. Kein `${{ }}` steht in Shell-Skripten.
 - Der Signier-Job checkt keinen Quellcode aus und führt nichts aus dem Build aus.
 - `dry_run=true` (Standard): vollständiger Lauf mit einem im Lauf erzeugten Wegwerf-Schlüssel. Der Entwurfs-Release wird wieder gelöscht, und es wird nichts veröffentlicht.
+- `dry_run=true` + `real_key=true`: wie oben, aber der Job `sign` nutzt das Environment `release` (Freigabe durch den Owner) und den echten Schlüssel. So wird der fixierte Zertifikat-Pin vollständig geprüft. Der Entwurf wird trotzdem gelöscht, es wird nichts veröffentlicht.
+- `version_code=auto` (Standard): nächste freie Nummer = höchstes `beta-v*`-Release (auch Entwürfe) + 10, beim ersten Release `FIRST_VERSION_CODE` (100030). Eine vorhandene Nummer wird nie wiederverwendet, kleinere Nummern werden abgelehnt; `concurrency: release` verhindert parallele Läufe.
+- Echte Läufe und `real_key`-Testläufe brechen ab, wenn das APK nicht mit `PINNED_CERT` signiert ist oder der getestete Quellcode (`updates/release_channel.json`) einen anderen Schlüssel fixiert.
+- `windows-test` prüft zusätzlich, dass der Launcher ein Update mit falscher Prüfsumme ablehnt und das installierte Spiel unverändert lässt.
+
+## Aktueller Release-Schlüssel
+
+Seit 07.12.2026 (Owner-Freigabe für einen neuen Schlüssel): Zertifikat-SHA-256
+`1e1e5889db55bf43324f5c043246dc3b7d5610b7fd8972d7ee46a4fa5e997404` (öffentlich, auch in
+`release-signer.txt`). Der Schlüssel liegt verschlüsselt im Environment `release` und als
+Sicherung auf dem Owner-PC; er wurde nie in Git, Logs oder Chats ausgegeben.
+
+## Ablauf eines Releases (ohne PC)
+
+1. Actions → *Release (manual)* → Run workflow: `version_code=auto`, `dry_run` **aus**.
+2. Build, Regressionstests und Windows-Tests laufen (ca. 45 min).
+3. Der Lauf wartet am Job `sign` auf die Freigabe: GitHub-App → Actions → *Review deployments* → `release` → Approve.
+4. Danach wird signiert, als Entwurf hochgeladen, geprüft und erst dann als `latest` veröffentlicht.
+
+Rückgängig machen: Ein fehlerhaftes Release wird nicht überschrieben. Stattdessen ein
+korrigiertes Release mit höherer Nummer veröffentlichen. Windows-Launcher rollen ein Update,
+das beim Start sofort abstürzt, selbst zurück und laden diese Nummer nicht erneut.
+Notfalls das fehlerhafte Release auf *Pre-release* stellen, dann zeigt `latest` wieder auf
+das vorherige.
 
 ## Einrichtung ohne PC (nur Browser, auch am Handy)
 
