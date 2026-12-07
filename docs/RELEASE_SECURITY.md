@@ -24,6 +24,16 @@ Regeln (automatisch geprüft mit `python3 scripts/check_release_workflow.py`):
 - Echte Läufe und `real_key`-Testläufe brechen ab, wenn das APK nicht mit `PINNED_CERT` signiert ist oder der getestete Quellcode (`updates/release_channel.json`) einen anderen Schlüssel fixiert.
 - `windows-test` prüft zusätzlich, dass der Launcher ein Update mit falscher Prüfsumme ablehnt und das installierte Spiel unverändert lässt, und dass er eine Version, die beim Start sofort abstürzt, zurückrollt und danach nicht erneut lädt.
 
+## Inhaltspakete (Android-Updates im Spiel, seit 07.12.2026)
+
+Jedes Release enthält zusätzlich `loot-launch-content-<code>.pck`, die Spieldaten der APK als
+Godot-Paket. Der Job `sign` signiert es (`scripts/sign_content.sh`, RSA-3072, SHA-256) über
+`LOOT-LAUNCH-CONTENT-V1`, Versionsnummer, Shell-Fingerabdruck, Größe und SHA-256. `publish`
+nimmt es nur ins Manifest (`android.content`), wenn die Signatur zum öffentlichen Schlüssel im
+getesteten Quellcode passt (`updates/content_public_key.pem`). Das Spiel prüft dieselbe Signatur
+mit dem in der APK fest eingebauten Schlüssel, bevor es ein Paket verwendet. Ein fremdes oder
+nachträglich ausgetauschtes Paket wird abgelehnt.
+
 ## Aktueller Release-Schlüssel
 
 Seit 07.12.2026 (Owner-Freigabe für einen neuen Schlüssel): Zertifikat-SHA-256

@@ -10,7 +10,8 @@
 #   windows-test  no secrets    silent install, registry/shortcuts, headless start,
 #                               launcher update + checksum, uninstall keeps saves
 #   sign          env "release" (main only, no PR/fork access)  the ONLY job with the Android
-#                 key; runs no build output and no source code, checksum-pinned apksigner
+#                 and content keys; runs no build output and no source code, checksum-pinned
+#                 apksigner; signs the content pack (in-game updates) with OpenSSL
 #   publish       env "source"  manifest from the tested commit, draft -> verify -> latest
 #   cleanup       deletes this run's artifacts (always)
 #
@@ -24,7 +25,8 @@
 # Secrets: environment "source":  LOOT_SOURCE_DEPLOY_KEY (read-only deploy key, set by the PC setup) OR
 #                                  LOOT_SOURCE_READ_TOKEN (fine-grained token: LOOT-LAUNCH only, Contents read-only;
 #                                  can be created on a phone, see docs/RELEASE_SECURITY.md)
-#          environment "release": LOOT_ANDROID_KEYSTORE_BASE64, _PASSWORD, LOOT_ANDROID_KEY_ALIAS
+#          environment "release": LOOT_ANDROID_KEYSTORE_BASE64, _PASSWORD, LOOT_ANDROID_KEY_ALIAS,
+#                                  LOOT_CONTENT_SIGNING_KEY (RSA-3072 PEM for content packs)
 # Safety checks for this file: python3 scripts/check_release_workflow.py
 name: Release (manual)
 run-name: "${{ inputs.dry_run && 'Dry run' || 'Release' }} ${{ inputs.version_code }} @ ${{ inputs.source_ref }}"
@@ -198,9 +200,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/win" "$RUNNER_TEMP/apk"
           cp "$out/LootLaunchGame-$CODE.exe" "$out/LootLaunchSetup-$CODE.exe" "$out/Loot-Launch-Windows-x64.zip" \
              "$out/manifest.json" "$RUNNER_TEMP/notes.md" "$RUNNER_TEMP/win/"
-          cp "$apk" "$RUNNER_TEMP/apk/"
+          # Content pack = the same game data as the APK, for in-game updates without reinstalling.
+          cp "$apk" "$out/loot-launch-content-$CODE.pck" "$out/content_shell.txt" "$RUNNER_TEMP/apk/"
+          echo "App shell $(cat "$out/content_shell.txt")"
           (cd "$RUNNER_TEMP/win" && sha256sum ./*.exe ./*.zip ./manifest.json)
-          (cd "$RUNNER_TEMP/apk" && sha256sum ./*.apk)
+          (cd "$RUNNER_TEMP/apk" && sha256sum ./*.apk ./*.pck)
 
       # Artifacts of a public repository are downloadable by signed-in users: they hold
       # only the binaries that are published anyway (no source, no logs), live at most
@@ -401,13 +405,14 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Sign the APK (pinned certificate; dry run uses a throw-away key)
+      - name: Sign the APK and the content pack (pinned keys; dry run uses throw-away keys)
         id: sign
         if: inputs.android
         env:
           KS_B64: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEYSTORE_BASE64 || '' }}
           KS_PASS: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEYSTORE_PASSWORD || '' }}
           KS_ALIAS: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_ANDROID_KEY_ALIAS || '' }}
+          CONTENT_KEY: ${{ (!inputs.dry_run || inputs.real_key) && secrets.LOOT_CONTENT_SIGNING_KEY || '' }}
           PIN: ${{ inputs.dry_run && !inputs.real_key && 'dry-run' || env.PINNED_CERT }}
         run: |
           set -euo pipefail
@@ -415,6 +420,11 @@ jobs:
           bash self/scripts/sign_apk.sh "unsigned/loot-launch-android-$CODE-unsigned.apk" "signed/loot-launch-android-$CODE.apk" "$PIN" \
             | tee "$RUNNER_TEMP/sign.txt"
           echo "signer=$(grep -oE 'signer [0-9a-f]{64}' "$RUNNER_TEMP/sign.txt" | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+          # Real runs must use the content key from environment "release" (no throw-away fallback).
+          dry_pub=""; if [[ "$PIN" == "dry-run" ]]; then dry_pub="signed/content-dryrun-pub.pem"; fi
+          bash self/scripts/sign_content.sh "unsigned/loot-launch-content-$CODE.pck" "$CODE" "$(cat unsigned/content_shell.txt)" \
+            signed/content-signature.txt "$dry_pub"
+          cp "unsigned/loot-launch-content-$CODE.pck" unsigned/content_shell.txt signed/
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: inputs.android
@@ -513,11 +523,17 @@ jobs:
             python3 -c "import sys; sys.path.insert(0,'src/updates'); from apk_signer import signer_cert_sha256 as s; assert s(sys.argv[1])==sys.argv[2]" \
               "dist/loot-launch-android-$CODE.apk" "$expected"
             echo "APK signer verified: $expected"
-            args+=(--android "dist/loot-launch-android-$CODE.apk")
+            # Content pack: signature must match the key built into the tested game (dry run: throw-away key).
+            content_key=src/updates/content_public_key.pem
+            if [[ "$DRY_RUN" == "true" && "$REAL_KEY" != "true" ]]; then content_key=dist/content-dryrun-pub.pem; fi
+            args+=(--android "dist/loot-launch-android-$CODE.apk" --shell "$(cat dist/content_shell.txt)"
+                   --content "dist/loot-launch-content-$CODE.pck" --content-signature "$(cat dist/content-signature.txt)"
+                   --content-key "$content_key")
           fi
           python3 src/updates/build_manifest.py "${args[@]}" > /dev/null
+          echo "Manifest built (content pack signature verified against ${content_key:-no content pack})"
           shopt -s nullglob
-          (cd dist && sha256sum ./*.exe ./*.zip ./manifest.json ./*.apk > SHA256SUMS && cat SHA256SUMS)
+          (cd dist && sha256sum ./*.exe ./*.zip ./manifest.json ./*.apk ./*.pck > SHA256SUMS && cat SHA256SUMS)
 
       - name: Publish draft, verify, then make it the latest release (dry run deletes the draft)
         run: |
@@ -525,7 +541,9 @@ jobs:
           if [[ "$DRY_RUN" == "true" ]]; then tag="dryrun-$GITHUB_RUN_ID-$CODE"; else tag="beta-v$CODE"; fi
           assets=("dist/LootLaunchGame-$CODE.exe" "dist/LootLaunchSetup-$CODE.exe" dist/Loot-Launch-Windows-x64.zip dist/manifest.json dist/SHA256SUMS)
           platforms="Windows x64"
-          if [[ "$ANDROID" == "true" ]]; then assets=("dist/loot-launch-android-$CODE.apk" "${assets[@]}"); platforms="Android ARM64 und Windows x64"; fi
+          if [[ "$ANDROID" == "true" ]]; then
+            assets=("dist/loot-launch-android-$CODE.apk" "dist/loot-launch-content-$CODE.pck" "${assets[@]}"); platforms="Android ARM64 und Windows x64"
+          fi
           { echo "LOOT LAUNCH Beta $CODE – $platforms."; echo; cat dist/notes.md; echo
             echo "Windows: LootLaunchSetup-$CODE.exe installieren (Startmenü, Desktop, Deinstallation); Updates kommen automatisch beim Start."
             echo "Android: APK öffnen und Installation bestätigen; künftige Updates direkt im Spiel."; } > "$RUNNER_TEMP/body.md"

@@ -21,7 +21,9 @@ SIGN = ROOT / "scripts/sign_apk.sh"
 
 ALLOWED_ACTIONS = {"actions/checkout", "actions/upload-artifact", "actions/download-artifact",
                    "actions/setup-java", "actions/setup-dotnet"}
-KEY_SECRETS = {"LOOT_ANDROID_KEYSTORE_BASE64", "LOOT_ANDROID_KEYSTORE_PASSWORD", "LOOT_ANDROID_KEY_ALIAS"}
+KEY_SECRETS = {"LOOT_ANDROID_KEYSTORE_BASE64", "LOOT_ANDROID_KEYSTORE_PASSWORD", "LOOT_ANDROID_KEY_ALIAS",
+               "LOOT_CONTENT_SIGNING_KEY"}
+SIGN_CONTENT = ROOT / "scripts/sign_content.sh"
 JOB_PERMISSIONS = {
     "build": {"contents": "read"},
     "windows-test": {"contents": "read"},
@@ -101,7 +103,7 @@ for k in KEY_SECRETS:
           f"{k} is read only in real runs or approved real-key dry runs")
 check(len(re.findall(r"secrets\.LOOT_SOURCE_DEPLOY_KEY", text)) == 2, "deploy key referenced exactly twice")
 check(len(re.findall(r"secrets\.LOOT_SOURCE_READ_TOKEN", text)) == 2, "read token referenced exactly twice")
-check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_SOURCE_READ_TOKEN|LOOT_ANDROID_)", text), "no other secrets used")
+check(not re.search(r"secrets\.(?!LOOT_SOURCE_DEPLOY_KEY|LOOT_SOURCE_READ_TOKEN|LOOT_ANDROID_|LOOT_CONTENT_SIGNING_KEY\b)", text), "no other secrets used")
 
 # Sign job: no private source, nothing from the build is executed.
 sign_dump = yaml.dump(jobs["sign"])
@@ -137,6 +139,20 @@ check(not re.search(r"echo[^\n]*\$\{?KS_(PASS|B64|ALIAS)", s) and "set -x" not i
 check("--v1-signing-enabled false --v4-signing-enabled false" in s, "v2+v3 signature only")
 check("bom=$'\\xef\\xbb\\xbf'" in s and s.count('#"$bom"') == 3, "secrets stored from Windows (UTF-8 BOM, CRLF) are cleaned")
 check("exactly one signer" in s and "nothing signed" in s, "pinned certificate and single signer enforced")
+
+# --- content pack (in-game updates without reinstalling) --------------------------------
+c = SIGN_CONTENT.read_text(encoding="utf-8")
+check("umask 077" in c and "trap 'rm -rf \"$tmp\"' EXIT" in c, "content key only in a private temp dir, always deleted")
+check(not re.search(r"echo[^\n]*\$\{?(CONTENT_KEY|key)\b", c) and "set -x" not in c, "content key never printed")
+check("rsa_keygen_bits:3072" in c and "openssl dgst -sha256 -sign" in c and "openssl dgst -sha256 -verify" in c,
+      "RSA-3072 / SHA-256 signature, verified before it is written")
+check("LOOT-LAUNCH-CONTENT-V1\\n%s\\n%s\\n%s\\n%s\\n" in c, "signed text = the format the game verifies")
+check("nothing signed" in c and 'dry_pub=""; if [[ "$PIN" == "dry-run" ]]' in text,
+      "real runs never fall back to a throw-away content key")
+check("--content-key \"$content_key\"" in text and "content_key=src/updates/content_public_key.pem" in text,
+      "published content pack must verify against the key built into the tested game")
+check('"dist/loot-launch-content-$CODE.pck"' in text and "./*.pck > SHA256SUMS" in text,
+      "content pack is a release asset and in SHA256SUMS")
 
 # --- compatibility with the live server ------------------------------------------------
 check("Live server compatibility" in text and "minimum <= client <= server" in text
