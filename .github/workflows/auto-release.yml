@@ -77,7 +77,10 @@ jobs:
           echo "Live branch $head, published release built from ${last:-none}"
           if [[ "$head" == "$last" ]]; then echo "Nothing new"; exit 0; fi
           if [[ -n "$last" ]] && git -C src cat-file -e "$last^{commit}" 2>/dev/null; then
-            relevant="$(git -C src diff --name-only "$last" "$head" | grep -vE '^(docs/|server/|supabase/|site/)|\.md$' || true)"
+            # --no-renames: rename detection needs file contents, which this blob-less clone does not have.
+            # The diff runs on its own line so that a failure stops the job instead of looking like "no changes".
+            git -C src diff --no-renames --name-only "$last" "$head" > "$RUNNER_TEMP/changed.txt"
+            relevant="$(grep -vE '^(docs/|server/|supabase/|site/)|\.md$' "$RUNNER_TEMP/changed.txt" || true)"
             if [[ -z "$relevant" ]]; then echo "Only docs/server/website changes - no client build"; exit 0; fi
             echo "Client-relevant files changed: $(wc -l <<<"$relevant")"
           fi
