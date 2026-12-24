@@ -72,7 +72,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  GODOT_VERSION: '4.7.2'
+  GODOT_VERSION: '4.8'
   SOURCE_REPO: 'Broosskyy/LOOT-LAUNCH'
   PINNED_CERT: '1e1e5889db55bf43324f5c043246dc3b7d5610b7fd8972d7ee46a4fa5e997404'
   FIRST_VERSION_CODE: '100030'
@@ -147,7 +147,7 @@ jobs:
           sudo apt-get install -y -qq nsis > /dev/null 2>&1
           root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
           yes | "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" --licenses > /dev/null 2>&1 || true
-          "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" "platform-tools" "build-tools;35.0.1" > /dev/null 2>&1
+          "$root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$root" "platform-tools" "platforms;android-36" "build-tools;36.1.0" > /dev/null 2>&1
           base="https://github.com/godotengine/godot/releases/download/$GODOT_VERSION-stable"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/godot.zip" "$base/Godot_v$GODOT_VERSION-stable_linux.x86_64.zip"
           unzip -q "$RUNNER_TEMP/godot.zip" -d "$RUNNER_TEMP"
@@ -160,7 +160,7 @@ jobs:
           mkdir -p "$HOME/.config/godot"
           printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' \
             "$root" "$JAVA_HOME" > "$HOME/.config/godot/editor_settings-4.tres"
-          echo "$root/build-tools/35.0.1" >> "$GITHUB_PATH"
+          echo "$root/build-tools/36.1.0" >> "$GITHUB_PATH"
           godot --version
 
       # Public log: every tool's output goes to private files on the runner; only
